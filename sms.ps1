@@ -1,0 +1,1057 @@
+﻿# Load configuration from config.json
+$configPath = Join-Path $PSScriptRoot "config.json"
+if (-not (Test-Path $configPath)) {
+    Write-Host "ERROR: config.json not found at $configPath"
+    exit 1
+}
+$config = Get-Content $configPath -Raw | ConvertFrom-Json
+
+$email		= $config.email
+$mail_srv	= $config.mail_srv
+$mail_port	= $config.mail_port
+$login		= $config.login
+$pass		= $config.pass
+
+$modemFriendlyName = $config.modemFriendlyName
+
+$tg_token	= $config.telegram_bot_token
+$tg_chat_id	= $config.telegram_chat_id
+
+# File paths
+$logPath = Join-Path $PSScriptRoot "\log\_sms_log.txt"
+$checkPath = Join-Path $PSScriptRoot "\check\_sms_work.txt"
+$archivePath = Join-Path $PSScriptRoot "\archive\_sms_archive.txt"
+$pendingPath = Join-Path $PSScriptRoot "\check\parts.json"
+
+# Phone number to name mapping
+$phoneBook = @{
+    # Alphanumeric senders (7-bit GSM decoded)
+    "A-Business" = "Alfa-Bank"
+    "T-Bank" = "T-Bank"
+    "ETBANK.RU" = "IP-Business"
+    # Legacy keys (nibble-swapped, for fallback)
+    "1C690BE3F4BBBC393" = "Alfa-Bank"
+    "54AA038EC5AB4A55" = "IP-Business"
+    "4D6903CEE530" = "T-Bank"
+    # Numeric senders
+    "900" = "Sberbank"
+    "77677283" = "MCHS"
+    "778467" = "MTS"
+
+
+}
+
+# Global variables for state management
+$Script:PendingMessages = @{}
+$Script:MaxWaitTime = 300  # Maximum wait time for parts (5 minutes)
+$Script:ProcessedIncompleteIds = @{}  # Track IDs of incomplete messages already sent
+
+function Get-ModemPort {
+    # Search modem by friendly name
+    $modem = Get-PnpDevice -Status OK -FriendlyName $modemFriendlyName -ErrorAction SilentlyContinue
+    if ($modem) {
+        return $modem.Name.Split(@("(",")"))[1]
+    }
+    # Alternative search by USB VID/PID
+    $modem = Get-PnpDevice -Status OK | Where-Object { 
+        $_.InstanceId -like "USB\VID_12D1*" -or 
+        $_.InstanceId -like "USB\VID_12D1&PID_1003*"
+    }
+    if ($modem) {
+        return $modem.Name.Split(@("(",")"))[1]
+    }
+    return $null
+}
+
+function Update-CheckFile {
+    try {
+        New-Item $checkPath -type file -Force | Out-Null
+    } catch {
+        Write-Host "Warning: Could not update check file: $_"
+    }
+}
+
+function Write-LogFile {
+    param([string]$content)
+    try {
+        Add-Content -Path $logPath -Value $content -Encoding UTF8
+    } catch {
+        Write-Host "Warning: Could not write to log file: $_"
+    }
+}
+
+# ── HTML archive helpers ──────────────────────────────────────────────────────
+
+function Format-Bal {
+    param([double]$v)
+    return ($v.ToString('N2', [System.Globalization.CultureInfo]::InvariantCulture) `
+            -replace ',', [char]0x2009)   # thin space as thousand separator
+}
+
+function Get-LastHtmlBalance {
+    param([string]$html)
+    $m = [regex]::new(
+        '<td class="num">(-?[\d\u2009 ]+\.\d{2})</td>',
+        [System.Text.RegularExpressions.RegexOptions]::RightToLeft
+    ).Match($html)
+    if (-not $m.Success) { return $null }
+    return [double]($m.Groups[1].Value -replace '[\u2009 ]', '')
+}
+
+function New-UnknownRow {
+    param([string]$dt, [double]$diff, [double]$bal)
+    $inv  = [System.Globalization.CultureInfo]::InvariantCulture
+    $sign = if ($diff -gt 0) { "+$($diff.ToString('0.00', $inv))" } `
+            else              { $diff.ToString('0.00', $inv) }
+    $iStr = if ($diff -gt 0) { Format-Bal $diff    } else { '' }
+    $eStr = if ($diff -lt 0) { Format-Bal (-$diff) } else { '' }
+    return "      <tr class=`"unknown`"><td>$dt</td><td class=`"num income`">$iStr</td><td class=`"num expense`">$eStr</td><td class=`"num`">$(Format-Bal $bal)</td><td>&#x26A0; Неизвестная операция ($sign)</td></tr>"
+}
+
+function New-HtmlRow {
+    param([string]$css, [string]$dt, [double]$bal,
+          [double]$inc, [double]$exp, [string]$comment)
+    $iStr = if ($inc -gt 0) { Format-Bal $inc } else { '' }
+    $eStr = if ($exp -gt 0) { Format-Bal $exp } else { '' }
+    return "      <tr class=`"$css`"><td>$dt</td><td class=`"num income`">$iStr</td><td class=`"num expense`">$eStr</td><td class=`"num`">$(Format-Bal $bal)</td><td>$comment</td></tr>"
+}
+
+function Update-HtmlArchive {
+    param([hashtable]$message)
+
+    $sender = $message.PhoneName
+    $text   = $message.Text.Trim()
+    $dt     = "$($message.Date) $($message.Time)"
+
+    $htmlFiles = @{
+        'Alfa-Bank'    = Join-Path $PSScriptRoot 'archive\alfa_bank_archive.html'
+        'Sberbank'     = Join-Path $PSScriptRoot 'archive\sberbank_archive.html'
+        'IP-Business' = Join-Path $PSScriptRoot 'archive\ip_business_archive.html'
+    }
+    if (-not $htmlFiles.ContainsKey($sender)) { return }
+    $htmlPath = $htmlFiles[$sender]
+    if (-not (Test-Path $htmlPath)) { return }
+
+    $html         = [System.IO.File]::ReadAllText($htmlPath, [System.Text.Encoding]::UTF8)
+    $lastBal      = Get-LastHtmlBalance $html
+    $newRows      = [System.Collections.Generic.List[string]]::new()
+    $txDelta      = 0
+    $unknownDelta = 0
+
+    # ── Alfa-Bank ─────────────────────────────────────────────────────────────
+    if ($sender -eq 'Alfa-Bank') {
+        $txType = $null; $amount = 0.0; $reportedBal = 0.0; $comment = ''
+
+        if ($text -match '(?i)Postupilo\s+([\d.]+)\s+schet\s+\*\d+\s+ot\s+(.*?)\s+schet\s+\*\d+\.\s+Ostatok\s+([\d.]+)') {
+            $txType = 'credit'; $amount = [double]$Matches[1]
+            $comment = "Поступление от $($Matches[2].Trim())"
+            $reportedBal = [double]$Matches[3]
+        } elseif ($text -match '(?i)Spisano\s+([\d.]+)\s+schet\s+\*\d+.*?v\s+adres\s+(.*?)\s+schet\s+\*\d+\.\s+Ostatok\s+([\d.]+)') {
+            $txType = 'debit'; $amount = [double]$Matches[1]
+            $comment = "Списание: $($Matches[2].Trim())"
+            $reportedBal = [double]$Matches[3]
+        }
+
+        if ($txType) {
+            if ($null -ne $lastBal) {
+                $expectedBal = if ($txType -eq 'credit') { $lastBal + $amount } else { $lastBal - $amount }
+                $diff = $reportedBal - $expectedBal
+                if ([Math]::Abs($diff) -gt 0.015) {
+                    $newRows.Add((New-UnknownRow $dt $diff $reportedBal))
+                    $unknownDelta++; $lastBal = $reportedBal
+                }
+                $newBal = if ($txType -eq 'credit') { $lastBal + $amount } else { $lastBal - $amount }
+            } else { $newBal = $reportedBal }
+            $inc = if ($txType -eq 'credit') { $amount } else { 0.0 }
+            $xp  = if ($txType -eq 'debit')  { $amount } else { 0.0 }
+            $newRows.Add((New-HtmlRow $txType $dt $newBal $inc $xp $comment))
+            $txDelta = 1
+        }
+    }
+
+    # ── Sberbank ──────────────────────────────────────────────────────────────
+    elseif ($sender -eq 'Sberbank') {
+        $txType = $null; $amount = 0.0; $reportedBal = 0.0; $comment = ''
+        $bp = 'Баланс:?\s*([\d\xA0 ]+[.,]?\d*)'   # balance sub-pattern
+
+        if      ($text -match "(?i)Зачисление\s+([\d\xA0 ]+)\S+\s+$bp")      { $txType='credit'; $comment='Зачисление' }
+        elseif  ($text -match "(?i)Перевод\s+([\d\xA0 ]+)\S+.*?$bp")         { $txType='credit'; $comment='Перевод (входящий)' }
+        elseif  ($text -match "(?i)Выдача\s+([\d\xA0 ]+)\S+.*?$bp")          { $txType='debit';  $comment='Выдача в банкомате' }
+        elseif  ($text -match "(?i)Списание\s+([\d\xA0 ]+)\S+\s+$bp")        { $txType='debit';  $comment='Списание' }
+        elseif  ($text -match "(?i)плата\s+\S+\s+([\d]+)\S+.*?$bp")          { $txType='debit';  $comment='Плата за уведомления' }
+
+        if ($txType) {
+            $amount      = [double]($Matches[1] -replace '[\xA0 ]', '')
+            $reportedBal = [double]($Matches[2] -replace '[\xA0 ]', '' -replace ',', '.')
+            if ($null -ne $lastBal) {
+                $expectedBal = if ($txType -eq 'credit') { $lastBal + $amount } else { $lastBal - $amount }
+                $diff = $reportedBal - $expectedBal
+                if ([Math]::Abs($diff) -gt 0.015) {
+                    $newRows.Add((New-UnknownRow $dt $diff $reportedBal))
+                    $unknownDelta++; $lastBal = $reportedBal
+                }
+                $newBal = if ($txType -eq 'credit') { $lastBal + $amount } else { $lastBal - $amount }
+            } else { $newBal = $reportedBal }
+            $inc = if ($txType -eq 'credit') { $amount } else { 0.0 }
+            $xp  = if ($txType -eq 'debit')  { $amount } else { 0.0 }
+            $newRows.Add((New-HtmlRow $txType $dt $newBal $inc $xp $comment))
+            $txDelta = 1
+        }
+    }
+
+    # ── IP-Business ──────────────────────────────────────────────────────────
+    elseif ($sender -eq 'IP-Business') {
+        if ($text -match '(?i)Остаток\s+([\d.]+)\s+RUB') {
+            # Balance snapshot
+            $snapBal = [double]$Matches[1]
+            if ($null -ne $lastBal) {
+                $diff = $snapBal - $lastBal
+                if ([Math]::Abs($diff) -gt 0.015) {
+                    $newRows.Add((New-UnknownRow $dt $diff $snapBal))
+                    $unknownDelta++
+                }
+            }
+            $newRows.Add("      <tr class=`"snapshot`"><td>$dt</td><td class=`"num income`"></td><td class=`"num expense`"></td><td class=`"num`">$(Format-Bal $snapBal)</td><td>&#x2713; Сверка баланса</td></tr>")
+        } elseif ($text -match '(?i)(Зачисление|Списание)\s+([\d.]+)\s+RUB\.\s+Контрагент\s+(.*?)\.?\s*$') {
+            # Save groups BEFORE any other -match (which would overwrite $Matches).
+            $opName, $amountStr, $cpRaw = $Matches[1], $Matches[2], $Matches[3]
+            $txType  = if ($opName -like 'З*' -or $opName -like 'з*') { 'credit' } else { 'debit' }
+            $amount  = [double]$amountStr
+            $cp      = $cpRaw.Trim() -replace '\.$', ''
+            $comment = if ($txType -eq 'credit') { "Поступление от $cp" } else { "Списание: $cp" }
+            $newBal  = if ($null -ne $lastBal) {
+                if ($txType -eq 'credit') { $lastBal + $amount } else { $lastBal - $amount }
+            } else { $amount }
+            $inc = if ($txType -eq 'credit') { $amount } else { 0.0 }
+            $xp  = if ($txType -eq 'debit')  { $amount } else { 0.0 }
+            $newRows.Add((New-HtmlRow $txType $dt $newBal $inc $xp $comment))
+            $txDelta = 1
+        }
+    }
+
+    if ($newRows.Count -eq 0) { return }
+
+    # Insert rows before </tbody>
+    $pos = $html.LastIndexOf('</tbody>')
+    if ($pos -lt 0) { return }
+    $html = $html.Substring(0, $pos) + ($newRows -join "`n") + "`n    " + $html.Substring($pos)
+
+    # Update footer counters
+    if ($txDelta -gt 0) {
+        $m = [regex]::Match($html, 'Операций:\s*(\d+)')
+        if ($m.Success) { $html = $html.Replace($m.Value, "Операций: $([int]$m.Groups[1].Value + $txDelta)") }
+    }
+    if ($unknownDelta -gt 0) {
+        $m = [regex]::Match($html, 'Неизвестных:\s*(\d+)')
+        if ($m.Success) { $html = $html.Replace($m.Value, "Неизвестных: $([int]$m.Groups[1].Value + $unknownDelta)") }
+    }
+
+    [System.IO.File]::WriteAllText($htmlPath, $html, [System.Text.Encoding]::UTF8)
+}
+
+function Write-ArchiveFile {
+    param([hashtable]$message)
+    try {
+        if ($message.IsIncomplete) {
+            $archiveLine = "`"$($message.Date) $($message.Time)`"`t`"$($message.PhoneName) (INCOMPLETE: $($message.ReceivedParts.Count)/$($message.TotalParts))`"`t`"$($message.Text)`""
+        } else {
+            $archiveLine = "`"$($message.Date) $($message.Time)`"`t`"$($message.PhoneName)`"`t`"$($message.Text)`""
+        }
+        Add-Content -Path $archivePath -Value $archiveLine -Encoding UTF8
+    } catch {
+        Write-Host "Warning: Could not write to archive file: $_"
+    }
+    if (-not $message.IsIncomplete) {
+        try {
+            Update-HtmlArchive -message $message
+        } catch {
+            $errMsg = "Warning: Could not update HTML archives for $($message.PhoneName) '$($message.Text.Substring(0, [Math]::Min(60, $message.Text.Length)))': $_"
+            Write-Host $errMsg
+            Write-LogFile "[$(Get-Date -Format 'u')] $errMsg"
+        }
+    }
+}
+
+function HexToBytes {
+    param([string]$hex)
+    $bytes = [byte[]]::new($hex.Length / 2)
+    for ($i = 0; $i -lt $hex.Length; $i += 2) {
+        $bytes[$i / 2] = [Convert]::ToByte($hex.Substring($i, 2), 16)
+    }
+    return $bytes
+}
+
+function Parse-PDU-Message {
+    param([string]$pdu, [int]$index)
+    try {
+        $pduBytes = HexToBytes $pdu
+        
+        # SMSC length
+        $smscLen = $pduBytes[0]
+        $pos = 1 + $smscLen  # Skip SMSC
+        if ($pos -ge $pduBytes.Length) {
+            Write-Host "Invalid PDU: too short after SMSC"
+            return $null
+        }
+        
+        # First octet
+        $firstOctet = $pduBytes[$pos]
+        $pos++
+        $hasUdh = ($firstOctet -band 0x40) -ne 0
+        
+        # Sender address length
+        $senderLen = $pduBytes[$pos]
+        $pos++
+        
+        # Sender type
+        $senderType = $pduBytes[$pos]
+        $pos++
+        
+        # Determine whether sender is alphanumeric
+        $isAlphanumeric = ($senderType -band 0xF0) -in 0xD0, 0xD1
+        
+        # Parse sender
+        if ($isAlphanumeric) {
+            # Alphanumeric: senderLen is in semi-octets, bytes = ceil(senderLen/2)
+            # Number of 7-bit characters = floor(senderLen * 4 / 7)
+            $senderBytesCount = [Math]::Ceiling($senderLen / 2)
+            $senderChars = [Math]::Floor($senderLen * 4 / 7)
+            if ($pos + $senderBytesCount -gt $pduBytes.Length) {
+                Write-Host "Invalid PDU: sender data exceeds length"
+                return $null
+            }
+            $senderBytes = $pduBytes[$pos..($pos + $senderBytesCount - 1)]
+            $sender = Decode-7BitGSM $senderBytes $senderChars
+            $sender = $sender -replace '[\x00-\x1F\x7F-\x9F]', ''
+            $pos += $senderBytesCount
+        } else {
+            # Numeric: swapped nibbles
+            $senderBytesCount = [Math]::Ceiling($senderLen / 2)
+            if ($pos + $senderBytesCount -gt $pduBytes.Length) {
+                Write-Host "Invalid PDU: sender data exceeds length"
+                return $null
+            }
+            
+            $senderBytes = $pduBytes[$pos..($pos + $senderBytesCount - 1)]
+            $sender = ""
+            foreach ($b in $senderBytes) {
+                $low = $b -band 0x0F
+                $high = ($b -shr 4) -band 0x0F
+                $sender += $low.ToString('X')
+                if ($high -ne 0xF) { $sender += $high.ToString('X') }
+            }
+            
+            # Add + for international format
+            if ($senderType -eq 0x91 -and $sender -match "^\d") {
+                $sender = "+$sender"
+            }
+            $pos += $senderBytesCount
+        }
+        
+        # TP-PID
+        $tpPid = $pduBytes[$pos]
+        $pos++
+        
+        # TP-DCS
+        $dcs = $pduBytes[$pos]
+        $pos++
+        $isUcs2 = ($dcs -band 0x0C) -eq 0x08
+        $is8Bit = ($dcs -band 0x0C) -eq 0x04
+        $is7Bit = -not ($isUcs2 -or $is8Bit)
+        
+        # TP-SCTS (7 bytes) - Timestamp
+        if ($pos + 7 -gt $pduBytes.Length) {
+            Write-Host "Invalid PDU: timestamp exceeds length"
+            return $null
+        }
+        
+        $scts = $pduBytes[$pos..($pos + 6)]
+        $year = "{0:X}{1:X}" -f ($scts[0] -band 0x0F), ($scts[0] -shr 4)
+        $month = "{0:X}{1:X}" -f ($scts[1] -band 0x0F), ($scts[1] -shr 4)
+        $day = "{0:X}{1:X}" -f ($scts[2] -band 0x0F), ($scts[2] -shr 4)
+        $hour = "{0:X}{1:X}" -f ($scts[3] -band 0x0F), ($scts[3] -shr 4)
+        $minute = "{0:X}{1:X}" -f ($scts[4] -band 0x0F), ($scts[4] -shr 4)
+        $second = "{0:X}{1:X}" -f ($scts[5] -band 0x0F), ($scts[5] -shr 4)
+        
+        $date = "20$year.$month.$day"
+        $time = $hour + ":" + $minute + ":" + $second
+        $pos += 7
+        
+        # TP-UDL (User Data Length)
+        if ($pos -ge $pduBytes.Length) {
+            Write-Host "Invalid PDU: UDL exceeds length"
+            return $null
+        }
+        
+        $udl = $pduBytes[$pos]
+        $pos++
+
+        # For 7-bit encoding, UDL is in septets (characters); for UCS2/8-bit, it's in octets
+        if ($is7Bit) {
+            $udlBytes = [Math]::Ceiling($udl * 7 / 8)
+        } else {
+            $udlBytes = $udl
+        }
+
+        # User Data
+        $remainingBytes = $pduBytes.Length - $pos
+        if ($remainingBytes -lt $udlBytes) {
+            Write-Host "Warning: UD requires $udlBytes bytes but only $remainingBytes remain"
+            $udlBytes = $remainingBytes
+            if ($is7Bit) {
+                $udl = [Math]::Floor($udlBytes * 8 / 7)
+            } else {
+                $udl = $udlBytes
+            }
+        }
+
+        $ud = $pduBytes[$pos..($pos + $udlBytes - 1)]
+
+        # Parse UDH
+        $udhLen = 0
+        $multipartInfo = $null
+        $textSeptets = $udl
+        $bitOffset = 0
+
+        if ($hasUdh -and $ud.Length -gt 0) {
+            $udhLen = $ud[0]
+            if ($udhLen -gt 0 -and $ud.Length -ge $udhLen + 1) {
+                $udhData = $ud[1..$udhLen]
+                $i = 0
+                while ($i -lt $udhData.Length) {
+                    $iei = $udhData[$i++]
+                    if ($i -ge $udhData.Length) { break }
+                    $iedLen = $udhData[$i++]
+                    if ($i + $iedLen -gt $udhData.Length) { break }
+                    $ied = $udhData[$i..($i + $iedLen - 1)]
+
+                    if ($iei -eq 0x00 -and $iedLen -eq 3) {
+                        $multipartInfo = @{ Ref = $ied[0]; Total = $ied[1]; Part = $ied[2]; Type = "8bit" }
+                        break
+                    } elseif ($iei -eq 0x08 -and $iedLen -eq 4) {
+                        $ref = ($ied[0] -shl 8) -bor $ied[1]
+                        $multipartInfo = @{ Ref = $ref; Total = $ied[2]; Part = $ied[3]; Type = "16bit" }
+                        break
+                    }
+                    $i += $iedLen
+                }
+            }
+
+            if ($is7Bit) {
+                # For 7-bit: UDH occupies ceil((udhLen+1)*8/7) septets, with fill bits for alignment
+                $udhBits = ($udhLen + 1) * 8
+                $udhSeptets = [Math]::Ceiling($udhBits / 7)
+                $textSeptets = $udl - $udhSeptets
+                $bitOffset = $udhSeptets * 7
+                # Keep all bytes — decoder will use bit offset to skip UDH
+            } else {
+                # For UCS2/8-bit: just strip UDH bytes
+                $ud = $ud[($udhLen + 1)..($ud.Length - 1)]
+            }
+        }
+
+        # Decode User Data based on DCS
+        $decodedText = ""
+        if ($isUcs2) {
+            $decodedText = [Text.Encoding]::BigEndianUnicode.GetString($ud)
+        } elseif ($is7Bit) {
+            $decodedText = Decode-7BitGSM $ud $textSeptets $bitOffset
+        } elseif ($is8Bit) {
+            $decodedText = [Text.Encoding]::ASCII.GetString($ud)
+        } else {
+            Write-Host "Unsupported DCS encoding"
+            return $null
+        }
+        $decodedText = $decodedText -replace '[\x00-\x1F\x7F-\x9F]', ''
+        
+        # Phone name mapping
+        $phoneName = $sender
+        if ($phoneBook.ContainsKey($sender)) {
+            $phoneName = $phoneBook[$sender]
+        }
+        
+        $message = @{
+            Index = $index
+            Phone = $sender
+            PhoneName = $phoneName
+            Date = $date
+            Time = $time
+            Text = $decodedText.Trim()
+            Raw = $pdu
+            Timestamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+            DateTime = $null
+        }
+        
+        # Setting the DateTime from fallback to the current date in case of an error
+        try {
+            $message.DateTime = [datetime]::ParseExact("$date $time", "yyyy.MM.dd HH:mm:ss", $null)
+        } catch {
+            Write-Host "Invalid timestamp in PDU, using current time: $_"
+            $message.DateTime = Get-Date
+            $message.Date = (Get-Date).ToString("yyyy.MM.dd")
+            $message.Time = (Get-Date).ToString("HH:mm:ss")
+        }
+        
+        $message.IsMultipart = $multipartInfo -ne $null
+        $message.MultipartInfo = $multipartInfo
+        return $message
+    } catch {
+        Write-Host "Error parsing PDU: $_"
+        return $null
+    }
+}
+
+function Decode-7BitGSM {
+    param([byte[]]$data, [int]$udl, [int]$bitOffset = 0)
+
+    # 7-bit unpacking with optional bit offset (for skipping UDH in multipart)
+    $septets = $udl
+    $bits = New-Object System.Collections.BitArray -ArgumentList (,$data)
+    $text = ""
+    for ($i = 0; $i -lt $septets; $i++) {
+        $charBits = 0
+        for ($j = 0; $j -lt 7; $j++) {
+            $bitIndex = $bitOffset + ($i * 7) + $j
+            if ($bitIndex -lt $bits.Length -and $bits[$bitIndex]) {
+                $charBits = $charBits -bor (1 -shl $j)
+            }
+        }
+        $text += [char]$charBits
+    }
+    return $text.TrimEnd([char]0)
+}
+
+function Process-MultipartMessage {
+    param([hashtable]$message)
+    
+    $multipart = $message.MultipartInfo
+    $messageId = "$($message.Phone)_$($multipart.Ref)"
+
+    # Skip if this multipart ID was already processed as incomplete
+    if ($Script:ProcessedIncompleteIds.ContainsKey($messageId)) {
+        Write-Host "Skipping already-processed incomplete message: $messageId"
+        return $null
+    }
+
+    if (-not $Script:PendingMessages.ContainsKey($messageId)) {
+        $Script:PendingMessages[$messageId] = @{
+            Phone = $message.Phone
+            PhoneName = $message.PhoneName
+            Date = $message.Date
+            Time = $message.Time
+            TotalParts = $multipart.Total
+            ReceivedParts = @{}
+            OriginalIndices = @()
+            Timestamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        }
+    }
+    
+    $pending = $Script:PendingMessages[$messageId]
+    
+    # Bring the part number to the line
+    $partKey = $multipart.Part.ToString()
+
+    # Check for duplicate part
+    if ($pending.ReceivedParts.ContainsKey($partKey)) { return $null }
+    
+    # Add part
+    $pending.ReceivedParts[$partKey] = $message.Text
+    $pending.OriginalIndices += $message.Index
+    $pending.LastUpdated = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+    
+    Write-Host "Multipart progress: $messageId - $($pending.ReceivedParts.Count)/$($pending.TotalParts) parts"
+    
+    # Check if complete
+    if ($pending.ReceivedParts.Count -eq $pending.TotalParts) {
+        # Sort parts and merge
+        $sortedParts = $pending.ReceivedParts.Keys | Sort-Object { [int]$_ }
+        $fullText = ($sortedParts | ForEach-Object { $pending.ReceivedParts[$_] }) -join ""
+        $completedMsg = @{
+            Phone = $pending.Phone
+            PhoneName = $pending.PhoneName
+            Date = $pending.Date
+            Time = $pending.Time
+            Text = $fullText.Trim()
+            IsMerged = $true
+            OriginalIndices = $pending.OriginalIndices
+            IsIncomplete = $false
+        }
+        # Remove from pending
+        $Script:PendingMessages.Remove($messageId)
+        return $completedMsg
+    }
+    return $null  # Not complete yet
+}
+
+function Process-SingleMessage {
+    param([hashtable]$message)
+    return @{
+        Phone = $message.Phone
+        PhoneName = $message.PhoneName
+        Date = $message.Date
+        Time = $message.Time
+        Text = $message.Text
+        IsMerged = $false
+        OriginalIndices = @($message.Index)
+        IsIncomplete = $false
+    }
+}
+
+function Process-IncompleteMultipart {
+    [System.Collections.ArrayList]$incomplete = @()
+    $currentTime = Get-Date
+    
+    foreach ($messageId in @($Script:PendingMessages.Keys)) {
+        $pending = $Script:PendingMessages[$messageId]
+        $timeDiff = ($currentTime - [datetime]::ParseExact($pending.Timestamp, "yyyy-MM-dd HH:mm:ss", $null)).TotalSeconds
+        
+        if ($timeDiff -ge $Script:MaxWaitTime) {
+            # Sort and merge available parts, mark missing
+            $sortedParts = $pending.ReceivedParts.Keys | Sort-Object { [int]$_ }
+            $fullText = ""
+            for ($p = 1; $p -le $pending.TotalParts; $p++) {
+                $pKey = $p.ToString()
+                if ($pending.ReceivedParts.ContainsKey($pKey)) {
+                    $fullText += $pending.ReceivedParts[$pKey]
+                } else {
+                    $fullText += "[MISSING PART $p]"
+                }
+            }
+            
+            $incompleteMsg = @{
+                Phone = $pending.Phone
+                PhoneName = $pending.PhoneName
+                Date = $pending.Date
+                Time = $pending.Time
+                Text = $fullText.Trim() + " [INCOMPLETE: $($pending.ReceivedParts.Count)/$($pending.TotalParts) parts]"
+                IsMerged = $true
+                OriginalIndices = $pending.OriginalIndices
+                IsIncomplete = $true
+            }
+            
+            $incomplete.Add($incompleteMsg) | Out-Null
+
+            # Track as processed so we don't re-create it from same PDU in modem
+            $Script:ProcessedIncompleteIds[$messageId] = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+
+            # Remove from pending
+            $Script:PendingMessages.Remove($messageId)
+        }
+    }
+    return ,$incomplete
+}
+
+function Cleanup-OldParts {
+    $currentTime = Get-Date
+    foreach ($messageId in @($Script:PendingMessages.Keys)) {
+        $pending = $Script:PendingMessages[$messageId]
+        $timeDiff = ($currentTime - [datetime]::ParseExact($pending.LastUpdated, "yyyy-MM-dd HH:mm:ss", $null)).TotalSeconds
+        if ($timeDiff -gt ($Script:MaxWaitTime * 2)) {
+            $Script:PendingMessages.Remove($messageId)
+        }
+    }
+}
+
+function Save-Parts {
+    param([hashtable]$parts)
+    try {
+        $pendingData = @{
+            PendingMessages = $parts
+            LastUpdate = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        }
+        $json = $pendingData | ConvertTo-Json -Depth 5
+        Out-File -FilePath $pendingPath -InputObject $json -Encoding UTF8
+    } catch {
+        Write-Host "Error saving parts: $_"
+    }
+}
+
+function Load-Parts {
+    try {
+        if (Test-Path $pendingPath) {
+            $json = Get-Content -Path $pendingPath -Raw -Encoding UTF8
+            $data = $json | ConvertFrom-Json
+            $Script:PendingMessages = @{}
+            
+            foreach ($property in $data.PendingMessages.PSObject.Properties) {
+                $pendingData = $property.Value
+
+                # Convert ReceivedParts from PSCustomObject back to Hashtable
+                $partsHashtable = @{}
+                if ($pendingData.ReceivedParts) {
+                    foreach ($partProp in $pendingData.ReceivedParts.PSObject.Properties) {
+                        $partsHashtable[$partProp.Name] = $partProp.Value
+                    }
+                }
+
+                # Convert OriginalIndices to array
+                $indices = @()
+                if ($pendingData.OriginalIndices) {
+                    $indices = @($pendingData.OriginalIndices)
+                }
+
+                $Script:PendingMessages[$property.Name] = @{
+                    Phone = $pendingData.Phone
+                    PhoneName = $pendingData.PhoneName
+                    Date = $pendingData.Date
+                    Time = $pendingData.Time
+                    TotalParts = [int]$pendingData.TotalParts
+                    ReceivedParts = $partsHashtable
+                    OriginalIndices = $indices
+                    Timestamp = $pendingData.Timestamp
+                    LastUpdated = $pendingData.LastUpdated
+                }
+            }
+        }
+    } catch {
+        Write-Host "Error loading pending messages: $_"
+    }
+}
+
+function Send-SmsEmail {
+    param([array]$messages)
+    try {
+        if ($messages.Count -eq 0) { return $false }
+        $sender = $messages[0].PhoneName -replace '[\x00-\x1F\x7F-\x9F]', ''
+        $mes = New-Object Net.Mail.MailMessage
+        $mes.From = "${sender} <${sender}@sms.example.invalid>"
+        $mes.To.Add($email)
+        $mes.Subject = "$($messages[0].Date) $($messages[0].Time)"
+        $mes.IsBodyHTML = $true
+        $senderEscaped = [System.Net.WebUtility]::HtmlEncode($sender)
+        $body = "<h3>SMS from " + $senderEscaped + "</h3><ul>"
+        foreach ($msg in $messages) {
+            $body += "<li><b>$($msg.Date) $($msg.Time)</b>:<br>$($msg.Text)</li>"
+        }
+        $body += "</ul>"
+        $mes.Body = $body
+        $mes.BodyEncoding = [System.Text.Encoding]::UTF8
+        $smtp = New-Object Net.Mail.SmtpClient($mail_srv, $mail_port)
+        $smtp.EnableSsl = $true
+        $smtp.Credentials = New-Object System.Net.NetworkCredential($login, $pass)
+        Write-Host "Sending email for $sender..."
+        $smtp.Send($mes)
+        Write-Host "Email sent successfully for $sender"
+        return $true
+    } catch {
+        Write-Host "Failed to send email: $_"
+        return $false
+    }
+}
+
+function Format-TelegramText {
+    param([array]$messages)
+    if ($messages.Count -eq 0) { return "" }
+    $sender = $messages[0].PhoneName -replace '[\x00-\x1F\x7F-\x9F]', ''
+    $senderEscaped = $sender -replace '[&]','&amp;' -replace '[<]','&lt;' -replace '[>]','&gt;'
+    $text = "<b>SMS from " + $senderEscaped + "</b>`n"
+    foreach ($msg in $messages) {
+        $msgText = $msg.Text -replace '[&]','&amp;' -replace '[<]','&lt;' -replace '[>]','&gt;'
+        $text += "`n<b>$($msg.Date) $($msg.Time)</b>`n" + $msgText + "`n"
+    }
+    return $text
+}
+
+function Send-SmsTelegram {
+    param([array]$messages)
+    try {
+        if ($messages.Count -eq 0) { return $false }
+        if (-not $tg_token -or $tg_token -eq "YOUR_BOT_TOKEN") { return $false }
+        if (-not $tg_chat_id -or $tg_chat_id -eq "YOUR_CHAT_ID") { return $false }
+
+        $text = Format-TelegramText $messages
+        $sender = $messages[0].PhoneName -replace '[\x00-\x1F\x7F-\x9F]', ''
+        $url = "https://api.telegram.org/bot" + $tg_token + "/sendMessage"
+
+        # Telegram limit: 4096 chars per message
+        $maxLen = 4096
+        $chunks = @()
+        if ($text.Length -le $maxLen) {
+            $chunks += $text
+        } else {
+            $lines = $text -split "`n"
+            $chunk = ""
+            foreach ($line in $lines) {
+                if (($chunk.Length + $line.Length + 1) -gt $maxLen -and $chunk.Length -gt 0) {
+                    $chunks += $chunk
+                    $chunk = ""
+                }
+                if ($chunk.Length -gt 0) { $chunk += "`n" }
+                $chunk += $line
+            }
+            if ($chunk.Length -gt 0) { $chunks += $chunk }
+        }
+
+        foreach ($chunk in $chunks) {
+            $body = @{
+                chat_id    = $tg_chat_id
+                text       = $chunk
+                parse_mode = "HTML"
+            } | ConvertTo-Json
+            $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+            Invoke-RestMethod -Uri $url -Method Post -Body $bodyBytes -ContentType "application/json; charset=utf-8" | Out-Null
+        }
+        Write-Host "Telegram sent successfully for $sender"
+        return $true
+    } catch {
+        Write-Host "Failed to send Telegram: $_"
+        return $false
+    }
+}
+
+# ── USB self-healing ─────────────────────────────────────────────────────────
+
+function Set-ModemPowerPolicy {
+    # Disable USB Selective Suspend per-device for live VID_12D1 instances.
+    # Idempotent. Called once after the modem first appears in Status=OK.
+    try {
+        $devs = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {
+            $_.InstanceId -like "USB\VID_12D1*" -and $_.Status -eq "OK"
+        }
+        foreach ($d in $devs) {
+            $applied = @()
+            $key = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($d.InstanceId)\Device Parameters"
+            if (-not (Test-Path $key)) {
+                New-Item -Path $key -Force -ErrorAction SilentlyContinue | Out-Null
+            }
+            if (Test-Path $key) {
+                Set-ItemProperty -Path $key -Name "SelectiveSuspendEnabled" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
+                Set-ItemProperty -Path $key -Name "EnhancedPowerManagementEnabled" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
+                $applied += "registry"
+            }
+            $wmi = Get-CimInstance -Namespace root\WMI -ClassName MSPower_DeviceEnable -ErrorAction SilentlyContinue |
+                Where-Object { $_.InstanceName -like "*$($d.InstanceId.Replace('\','*'))*" }
+            if ($wmi) {
+                Set-CimInstance -InputObject $wmi -Property @{ Enable = $false } -ErrorAction SilentlyContinue
+                $applied += "wmi"
+            }
+            $tag = if ($applied.Count -gt 0) { ($applied -join '+') } else { 'NONE' }
+            Write-LogFile "[$(Get-Date -Format 'u')] Power policy [$tag] for $($d.InstanceId)"
+        }
+        Write-Host "Power policy applied to $($devs.Count) modem instance(s)"
+    } catch {
+        Write-Host "Set-ModemPowerPolicy failed: $_"
+    }
+}
+
+function Try-ModemRescan {
+    try {
+        & pnputil /scan-devices 2>&1 | Out-Null
+        Write-Host "pnputil /scan-devices issued"
+    } catch {
+        Write-Host "scan-devices failed: $_"
+    }
+}
+
+function Try-RestartRootHubs {
+    try {
+        $hubs = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {
+            $_.InstanceId -like "USB\ROOT_HUB30\*" -and $_.Status -eq "OK"
+        }
+        foreach ($h in $hubs) {
+            & pnputil /restart-device $h.InstanceId 2>&1 | Out-Null
+            Write-Host "Restarted USB root hub: $($h.InstanceId)"
+        }
+    } catch {
+        Write-Host "Restart-RootHubs failed: $_"
+    }
+}
+
+# Initialization
+$Script:ModemMissingCount  = 0
+$Script:PowerPolicyApplied = $false
+Load-Parts
+Write-Host "=== PDU SMS PROCESSOR STARTED ==="
+Write-Host "Pending multipart messages: $($Script:PendingMessages.Count)"
+
+# Main loop
+while ($true) {
+    $currentTime = Get-Date -Format 'HH:mm:ss'
+    Write-Host "[$currentTime] Checking for messages... (Pending: $($Script:PendingMessages.Count))"
+    
+    # Cleanup old parts
+    Cleanup-OldParts
+    
+    $portName = Get-ModemPort
+    if ($portName) {
+        Update-CheckFile
+        if ($Script:ModemMissingCount -gt 0) {
+            Write-Host "Modem recovered after $($Script:ModemMissingCount) missing iterations"
+            Write-LogFile "[$(Get-Date -Format 'u')] MODEM RECOVERED on $portName after $($Script:ModemMissingCount) missing iterations"
+        }
+        $Script:ModemMissingCount = 0
+        if (-not $Script:PowerPolicyApplied) {
+            Set-ModemPowerPolicy
+            $Script:PowerPolicyApplied = $true
+        }
+    } else {
+        $Script:ModemMissingCount++
+        Write-Host "Modem not found (attempt $($Script:ModemMissingCount)), waiting..."
+        if ($Script:ModemMissingCount -eq 4) {
+            Write-LogFile "[$(Get-Date -Format 'u')] MODEM MISSING 4x (~1 min) - calling pnputil /scan-devices"
+            Try-ModemRescan
+        }
+        if ($Script:ModemMissingCount -eq 12) {
+            Write-LogFile "[$(Get-Date -Format 'u')] MODEM MISSING 12x (~3 min) - restarting USB root hubs"
+            Try-RestartRootHubs
+        }
+        Start-Sleep -Seconds 15
+        continue
+    }
+    
+    try {
+        $sp = New-Object System.IO.Ports.SerialPort($portName, 9600)
+        $sp.WriteTimeout = 500
+        $sp.ReadTimeout = 5000
+        $sp.DtrEnable = $true
+        if ($sp.IsOpen) { $sp.Close() }
+        try {
+            $sp.Open()
+        } catch {
+            Write-Host "Failed to open port, waiting..."
+            Start-Sleep -Seconds 5
+            continue
+        }
+        if ($sp.IsOpen) {
+            # Configure modem for PDU mode
+            $commands = @(
+                "AT",
+                "AT^CURC=0",
+                "AT+CPMS=`"ME`",`"ME`",`"ME`"",
+                "AT+CMGF=0",  # PDU mode
+                "AT+CSDH=1"
+            )
+            foreach ($cmd in $commands) {
+                $sp.Write("$cmd`r")
+                Start-Sleep -Milliseconds 500
+                $response = $sp.ReadExisting()
+            }
+            
+            # Process incomplete multipart messages
+            $incompleteMessages = Process-IncompleteMultipart
+            
+            # Check for messages in PDU mode
+            $sp.Write("AT+CMGL=4`r")  # 4 = all messages
+            Start-Sleep -Seconds 3
+            $response = $sp.ReadExisting()
+
+            $readyMessages = @{}  # Group by sender
+
+            if ($response -match "\+CMGL:") {
+                Write-Host "Found PDU messages, processing..."
+                Write-LogFile ""
+                Write-LogFile "--------------------------------------------------"
+                Write-LogFile ""
+                Write-LogFile (Get-Date -Format 'u')
+                Write-LogFile ""
+                Write-LogFile "AT+CMGL Response (raw):"
+                Write-LogFile $response
+
+                # Process messages
+                $rawMessages = $response -split '(?=\+CMGL:)' | Where-Object { $_ -match '\+CMGL:' }
+                $indicesToDelete = @()
+                
+                foreach ($rawMsg in $rawMessages) {
+                    if ($rawMsg -match '\+CMGL:\s*(\d+),(\d+),,(\d+)\s*([0-9A-Fa-f]+)') {
+                        $index = [int]$matches[1]
+                        $pduData = $matches[4].Trim() -replace '\s', ''
+                        
+                        $messageInfo = Parse-PDU-Message $pduData $index
+                        if (-not $messageInfo) {
+                            $indicesToDelete += $index
+                            continue
+                        }
+                        Write-LogFile ""
+                        Write-LogFile "--------------------------------------------------"
+                        Write-LogFile ""
+                        Write-LogFile (Get-Date -Format 'u')
+                        Write-LogFile ""
+                        Write-LogFile "[$index sms]"
+                        Write-LogFile "$($messageInfo.Phone)  $($messageInfo.Date)  $($messageInfo.Time) :: $($messageInfo.Text)"
+                        
+                        # Process message
+                        if ($messageInfo.IsMultipart) {
+                            $completeMessage = Process-MultipartMessage $messageInfo
+                            if ($completeMessage) {
+                                $sender = $completeMessage.PhoneName
+                                if (-not $readyMessages.ContainsKey($sender)) {
+                                    $readyMessages[$sender] = @()
+                                }
+                                $readyMessages[$sender] += $completeMessage
+                            }
+                            $indicesToDelete += $index
+                        } else {
+                            $singleMessage = Process-SingleMessage $messageInfo
+                            $sender = $singleMessage.PhoneName
+                            if (-not $readyMessages.ContainsKey($sender)) {
+                                $readyMessages[$sender] = @()
+                            }
+                            $readyMessages[$sender] += $singleMessage
+                            $indicesToDelete += $index
+                        }
+                    }
+                }
+                
+                # Delete ALL processed messages from modem (unique indices)
+                $uniqueIndicesToDelete = $indicesToDelete | Sort-Object | Get-Unique
+                foreach ($indexToDelete in $uniqueIndicesToDelete) {
+                    $sp.Write("AT+CMGD=$indexToDelete`r")
+                    Start-Sleep -Milliseconds 500
+                    $delResponse = $sp.ReadExisting()
+                    if ($delResponse -match "ERROR") {
+                        Write-Host "WARNING: Failed to delete index $indexToDelete : $delResponse"
+                        Write-LogFile "[$(Get-Date -Format 'u')] DELETE FAILED index $indexToDelete : $delResponse"
+                    } else {
+                        Write-Host "Deleted message index $indexToDelete"
+                    }
+                }
+
+                Write-LogFile "= = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = "
+            }
+
+            # Add incomplete messages to ready (grouped by sender) — always, even if no CMGL messages
+            if ($incompleteMessages.Count -gt 0) {
+                foreach ($incompleteMsg in $incompleteMessages) {
+                    $sender = $incompleteMsg.PhoneName
+                    if (-not $readyMessages.ContainsKey($sender)) {
+                        $readyMessages[$sender] = @()
+                    }
+                    $readyMessages[$sender] += $incompleteMsg
+                }
+            }
+
+            # Send notifications per sender (new + incomplete)
+            if ($readyMessages.Count -gt 0) {
+                $processedCount = ($readyMessages.Values | ForEach-Object { $_.Count } | Measure-Object -Sum).Sum
+                Write-Host "Sending $processedCount messages for $($readyMessages.Count) senders"
+
+                foreach ($sender in $readyMessages.Keys) {
+                    $senderMessages = $readyMessages[$sender]
+                    if ($senderMessages.Count -gt 0) {
+                        Write-Host "Sending $($senderMessages.Count) messages for $sender"
+                        $emailSent = Send-SmsEmail -messages $senderMessages
+                        $tgSent = Send-SmsTelegram -messages $senderMessages
+
+                        if ($emailSent -or $tgSent) {
+                            foreach ($msg in $senderMessages) {
+                                Write-ArchiveFile -message $msg
+                            }
+                        }
+                    }
+                }
+            }
+
+            # Save pending messages state
+            Save-Parts $Script:PendingMessages
+        }
+    } catch {
+        Write-Host "Error: $_"
+        Write-LogFile "[$(Get-Date -Format 'u')] ERROR: $_"
+    } finally {
+        if ($sp -and $sp.IsOpen) {
+            $sp.Close()
+        }
+    }
+    Write-Host "wait 15 sec ..."
+    Start-Sleep -Seconds 15
+}
