@@ -952,7 +952,7 @@ while ($true) {
                 $indicesToDelete = @()
                 
                 foreach ($rawMsg in $rawMessages) {
-                    if ($rawMsg -match '\+CMGL:\s*(\d+),(\d+),,(\d+)\s*([0-9A-Fa-f]+)') {
+                    if ($rawMsg -match '\+CMGL:\s*(\d+),(\d+),[^,]*,(\d+)\s*([0-9A-Fa-f]+)') {
                         $index = [int]$matches[1]
                         $pduData = $matches[4].Trim() -replace '\s', ''
                         
@@ -996,7 +996,7 @@ while ($true) {
                 $uniqueIndicesToDelete = $indicesToDelete | Sort-Object | Get-Unique
                 foreach ($indexToDelete in $uniqueIndicesToDelete) {
                     $sp.Write("AT+CMGD=$indexToDelete`r")
-                    Start-Sleep -Milliseconds 500
+                    Start-Sleep -Milliseconds 1000
                     $delResponse = $sp.ReadExisting()
                     if ($delResponse -match "ERROR") {
                         Write-Host "WARNING: Failed to delete index $indexToDelete : $delResponse"
@@ -1048,8 +1048,9 @@ while ($true) {
         Write-Host "Error: $_"
         Write-LogFile "[$(Get-Date -Format 'u')] ERROR: $_"
     } finally {
-        if ($sp -and $sp.IsOpen) {
-            $sp.Close()
+        if ($sp) {
+            if ($sp.IsOpen) { $sp.Close() }
+            $sp.Dispose()
         }
     }
     Write-Host "wait 15 sec ..."
