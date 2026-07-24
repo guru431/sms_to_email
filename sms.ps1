@@ -64,8 +64,10 @@ function Get-ModemPort {
 }
 
 function Update-CheckFile {
+    # Write a fresh UTC timestamp so Check_SMS can verify freshness instead of merely
+    # testing for existence. Called only after the modem answers AT+CMGL.
     try {
-        New-Item $checkPath -type file -Force | Out-Null
+        Set-Content -Path $checkPath -Value ([DateTime]::UtcNow.ToString('o')) -Encoding ASCII -Force
     } catch {
         Write-Host "Warning: Could not update check file: $_"
     }
@@ -154,14 +156,17 @@ function Update-HtmlArchive {
 
         if ($txType) {
             if ($null -ne $lastBal) {
-                $expectedBal = if ($txType -eq 'credit') { $lastBal + $amount } else { $lastBal - $amount }
-                $diff = $reportedBal - $expectedBal
-                if ([Math]::Abs($diff) -gt 0.015) {
-                    $newRows.Add((New-UnknownRow $dt $diff $reportedBal))
-                    $unknownDelta++; $lastBal = $reportedBal
+                # Balance right before THIS transaction, derived from the bank-reported post-balance.
+                $preActual = if ($txType -eq 'credit') { $reportedBal - $amount } else { $reportedBal + $amount }
+                $gap = $preActual - $lastBal
+                if ([Math]::Abs($gap) -gt 0.015) {
+                    # Unknown activity since our last known balance; reconcile up to pre-tx actual.
+                    $newRows.Add((New-UnknownRow $dt $gap $preActual))
+                    $unknownDelta++
                 }
-                $newBal = if ($txType -eq 'credit') { $lastBal + $amount } else { $lastBal - $amount }
-            } else { $newBal = $reportedBal }
+            }
+            # Operation row always ends at the bank-reported balance (avoids double-applying the amount).
+            $newBal = $reportedBal
             $inc = if ($txType -eq 'credit') { $amount } else { 0.0 }
             $xp  = if ($txType -eq 'debit')  { $amount } else { 0.0 }
             $newRows.Add((New-HtmlRow $txType $dt $newBal $inc $xp $comment))
@@ -184,14 +189,17 @@ function Update-HtmlArchive {
             $amount      = [double]($Matches[1] -replace '[\xA0 ]', '')
             $reportedBal = [double]($Matches[2] -replace '[\xA0 ]', '' -replace ',', '.')
             if ($null -ne $lastBal) {
-                $expectedBal = if ($txType -eq 'credit') { $lastBal + $amount } else { $lastBal - $amount }
-                $diff = $reportedBal - $expectedBal
-                if ([Math]::Abs($diff) -gt 0.015) {
-                    $newRows.Add((New-UnknownRow $dt $diff $reportedBal))
-                    $unknownDelta++; $lastBal = $reportedBal
+                # Balance right before THIS transaction, derived from the bank-reported post-balance.
+                $preActual = if ($txType -eq 'credit') { $reportedBal - $amount } else { $reportedBal + $amount }
+                $gap = $preActual - $lastBal
+                if ([Math]::Abs($gap) -gt 0.015) {
+                    # Unknown activity since our last known balance; reconcile up to pre-tx actual.
+                    $newRows.Add((New-UnknownRow $dt $gap $preActual))
+                    $unknownDelta++
                 }
-                $newBal = if ($txType -eq 'credit') { $lastBal + $amount } else { $lastBal - $amount }
-            } else { $newBal = $reportedBal }
+            }
+            # Operation row always ends at the bank-reported balance (avoids double-applying the amount).
+            $newBal = $reportedBal
             $inc = if ($txType -eq 'credit') { $amount } else { 0.0 }
             $xp  = if ($txType -eq 'debit')  { $amount } else { 0.0 }
             $newRows.Add((New-HtmlRow $txType $dt $newBal $inc $xp $comment))
@@ -650,6 +658,18 @@ function Cleanup-OldParts {
             $Script:PendingMessages.Remove($messageId)
         }
     }
+    # Prune ProcessedIncompleteIds so it does not grow unbounded and a message ref
+    # can be reused later. Entries are timestamps; drop those older than 2x MaxWaitTime.
+    foreach ($procId in @($Script:ProcessedIncompleteIds.Keys)) {
+        try {
+            $procAge = ($currentTime - [datetime]::ParseExact($Script:ProcessedIncompleteIds[$procId], "yyyy-MM-dd HH:mm:ss", $null)).TotalSeconds
+            if ($procAge -gt ($Script:MaxWaitTime * 2)) {
+                $Script:ProcessedIncompleteIds.Remove($procId)
+            }
+        } catch {
+            $Script:ProcessedIncompleteIds.Remove($procId)
+        }
+    }
 }
 
 function Save-Parts {
@@ -657,6 +677,7 @@ function Save-Parts {
     try {
         $pendingData = @{
             PendingMessages = $parts
+            ProcessedIncompleteIds = $Script:ProcessedIncompleteIds
             LastUpdate = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
         }
         $json = $pendingData | ConvertTo-Json -Depth 5
@@ -702,6 +723,15 @@ function Load-Parts {
                     LastUpdated = $pendingData.LastUpdated
                 }
             }
+
+            # Restore already-processed incomplete IDs so a restart does not re-send
+            # multipart fragments that were already flushed as incomplete.
+            if ($data.ProcessedIncompleteIds) {
+                $Script:ProcessedIncompleteIds = @{}
+                foreach ($procProp in $data.ProcessedIncompleteIds.PSObject.Properties) {
+                    $Script:ProcessedIncompleteIds[$procProp.Name] = $procProp.Value
+                }
+            }
         }
     } catch {
         Write-Host "Error loading pending messages: $_"
@@ -721,7 +751,8 @@ function Send-SmsEmail {
         $senderEscaped = [System.Net.WebUtility]::HtmlEncode($sender)
         $body = "<h3>SMS from " + $senderEscaped + "</h3><ul>"
         foreach ($msg in $messages) {
-            $body += "<li><b>$($msg.Date) $($msg.Time)</b>:<br>$($msg.Text)</li>"
+            $textEscaped = [System.Net.WebUtility]::HtmlEncode($msg.Text)
+            $body += "<li><b>$($msg.Date) $($msg.Time)</b>:<br>$textEscaped</li>"
         }
         $body += "</ul>"
         $mes.Body = $body
@@ -874,7 +905,9 @@ while ($true) {
     
     $portName = Get-ModemPort
     if ($portName) {
-        Update-CheckFile
+        # NOTE: heartbeat is NOT refreshed here. Finding a COM device only proves the
+        # modem enumerated, not that it answers AT. The heartbeat is written later,
+        # after a successful AT+CMGL reply, so a hung-but-visible modem alerts.
         if ($Script:ModemMissingCount -gt 0) {
             Write-Host "Modem recovered after $($Script:ModemMissingCount) missing iterations"
             Write-LogFile "[$(Get-Date -Format 'u')] MODEM RECOVERED on $portName after $($Script:ModemMissingCount) missing iterations"
@@ -930,12 +963,28 @@ while ($true) {
             # Process incomplete multipart messages
             $incompleteMessages = Process-IncompleteMultipart
             
-            # Check for messages in PDU mode
+            # Check for messages in PDU mode.
+            # Read until the modem returns a final result code (OK/ERROR) or a max
+            # wait elapses. A fixed 3s sleep + single ReadExisting truncated long
+            # multi-SMS dumps -> PDU parse errors / lost messages.
             $sp.Write("AT+CMGL=4`r")  # 4 = all messages
-            Start-Sleep -Seconds 3
-            $response = $sp.ReadExisting()
+            $response = ""
+            $cmglDeadline = (Get-Date).AddSeconds(10)
+            while ((Get-Date) -lt $cmglDeadline) {
+                Start-Sleep -Milliseconds 300
+                $response += $sp.ReadExisting()
+                if ($response -match "\r\n(OK|ERROR)\r\n") { break }
+            }
 
-            $readyMessages = @{}  # Group by sender
+            # Heartbeat: mark healthy ONLY when the modem actually answered AT+CMGL
+            # (final OK/ERROR or a +CMGL line). An enumerated-but-hung modem returns
+            # nothing here, so Check_SMS will correctly alert.
+            if ($response -match "\r\n(OK|ERROR)\r\n" -or $response -match "\+CMGL:") {
+                Update-CheckFile
+            }
+
+            $readyMessages   = @{}   # Group by sender
+            $indicesToDelete = @()   # Modem indices safe to delete (after archive)
 
             if ($response -match "\+CMGL:") {
                 Write-Host "Found PDU messages, processing..."
@@ -949,8 +998,7 @@ while ($true) {
 
                 # Process messages
                 $rawMessages = $response -split '(?=\+CMGL:)' | Where-Object { $_ -match '\+CMGL:' }
-                $indicesToDelete = @()
-                
+
                 foreach ($rawMsg in $rawMessages) {
                     if ($rawMsg -match '\+CMGL:\s*(\d+),(\d+),[^,]*,(\d+)\s*([0-9A-Fa-f]+)') {
                         $index = [int]$matches[1]
@@ -991,20 +1039,6 @@ while ($true) {
                         }
                     }
                 }
-                
-                # Delete ALL processed messages from modem (unique indices)
-                $uniqueIndicesToDelete = $indicesToDelete | Sort-Object | Get-Unique
-                foreach ($indexToDelete in $uniqueIndicesToDelete) {
-                    $sp.Write("AT+CMGD=$indexToDelete`r")
-                    Start-Sleep -Milliseconds 1000
-                    $delResponse = $sp.ReadExisting()
-                    if ($delResponse -match "ERROR") {
-                        Write-Host "WARNING: Failed to delete index $indexToDelete : $delResponse"
-                        Write-LogFile "[$(Get-Date -Format 'u')] DELETE FAILED index $indexToDelete : $delResponse"
-                    } else {
-                        Write-Host "Deleted message index $indexToDelete"
-                    }
-                }
 
                 Write-LogFile "= = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = "
             }
@@ -1020,29 +1054,50 @@ while ($true) {
                 }
             }
 
-            # Send notifications per sender (new + incomplete)
+            # Persist pending multipart state BEFORE deleting anything from the modem,
+            # so a crash between AT+CMGD and disk write cannot lose parts held only in memory.
+            Save-Parts $Script:PendingMessages
+
+            # Archive + notify per sender.
+            # Archive is a local, reliable write and runs UNCONDITIONALLY so an SMS is
+            # never lost when both notification channels fail. Notifications are best-effort.
             if ($readyMessages.Count -gt 0) {
                 $processedCount = ($readyMessages.Values | ForEach-Object { $_.Count } | Measure-Object -Sum).Sum
-                Write-Host "Sending $processedCount messages for $($readyMessages.Count) senders"
+                Write-Host "Processing $processedCount messages for $($readyMessages.Count) senders"
 
                 foreach ($sender in $readyMessages.Keys) {
                     $senderMessages = $readyMessages[$sender]
                     if ($senderMessages.Count -gt 0) {
+                        foreach ($msg in $senderMessages) {
+                            Write-ArchiveFile -message $msg
+                        }
                         Write-Host "Sending $($senderMessages.Count) messages for $sender"
                         $emailSent = Send-SmsEmail -messages $senderMessages
                         $tgSent = Send-SmsTelegram -messages $senderMessages
-
-                        if ($emailSent -or $tgSent) {
-                            foreach ($msg in $senderMessages) {
-                                Write-ArchiveFile -message $msg
-                            }
+                        if (-not ($emailSent -or $tgSent)) {
+                            Write-LogFile "[$(Get-Date -Format 'u')] NOTIFY FAILED for $sender ($($senderMessages.Count) msg) - archived, no email/telegram"
                         }
                     }
                 }
             }
 
-            # Save pending messages state
-            Save-Parts $Script:PendingMessages
+            # Delete processed messages from the modem LAST — only after they have been
+            # archived (and a notification attempted). Deleting before send/archive risked
+            # losing SMS on notification failure.
+            if ($indicesToDelete.Count -gt 0) {
+                $uniqueIndicesToDelete = $indicesToDelete | Sort-Object | Get-Unique
+                foreach ($indexToDelete in $uniqueIndicesToDelete) {
+                    $sp.Write("AT+CMGD=$indexToDelete`r")
+                    Start-Sleep -Milliseconds 1000
+                    $delResponse = $sp.ReadExisting()
+                    if ($delResponse -match "ERROR") {
+                        Write-Host "WARNING: Failed to delete index $indexToDelete : $delResponse"
+                        Write-LogFile "[$(Get-Date -Format 'u')] DELETE FAILED index $indexToDelete : $delResponse"
+                    } else {
+                        Write-Host "Deleted message index $indexToDelete"
+                    }
+                }
+            }
         }
     } catch {
         Write-Host "Error: $_"
