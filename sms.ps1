@@ -129,6 +129,7 @@ function Update-HtmlArchive {
         'Alfa-Bank'    = Join-Path $PSScriptRoot 'archive\alfa_bank_archive.html'
         'Sberbank'     = Join-Path $PSScriptRoot 'archive\sberbank_archive.html'
         'IP-Business' = Join-Path $PSScriptRoot 'archive\ip_business_archive.html'
+        'T-Bank'       = Join-Path $PSScriptRoot 'archive\tbank_archive.html'
     }
     if (-not $htmlFiles.ContainsKey($sender)) { return }
     $htmlPath = $htmlFiles[$sender]
@@ -230,6 +231,46 @@ function Update-HtmlArchive {
             $newBal  = if ($null -ne $lastBal) {
                 if ($txType -eq 'credit') { $lastBal + $amount } else { $lastBal - $amount }
             } else { $amount }
+            $inc = if ($txType -eq 'credit') { $amount } else { 0.0 }
+            $xp  = if ($txType -eq 'debit')  { $amount } else { 0.0 }
+            $newRows.Add((New-HtmlRow $txType $dt $newBal $inc $xp $comment))
+            $txDelta = 1
+        }
+    }
+
+    # ── T-Bank ────────────────────────────────────────────────────────────────
+    # Working account of the managers, not a client-facing one: top-ups from other
+    # accounts and ATM withdrawals. There is no counterparty field in these SMS —
+    # "Др. банк" and "Банкомат Т-Банка" name the channel, not the payer.
+    elseif ($sender -eq 'T-Bank') {
+        $txType = $null; $amount = 0.0; $reportedBal = 0.0; $comment = ''
+        # Amount and balance arrive both as "RUB" and as "₽" (wording changed in Mar 2026).
+        $cur = '(?:RUB|₽)'
+        $num = '([\d  .,]+?)'
+
+        if ($text -match "(?i)Пополнение\.\s*Сч[её]т\s+\S+\.\s*$num\s*$cur\..*?Доступно\s+$num\s*$cur\s*$") {
+            $txType = 'credit'; $comment = 'Пополнение (перевод с другого счёта)'
+            $amount      = [double]($Matches[1] -replace '[  ]', '' -replace ',', '.')
+            $reportedBal = [double]($Matches[2] -replace '[  ]', '' -replace ',', '.')
+        } elseif ($text -match "(?i)Снятие,\s*(?:сч[её]т\s+карты|карт[аы])\s*\*?(\d+)\.\s*$num\s*$cur\..*?Доступно\s+$num\s*$cur\s*$") {
+            $txType = 'debit'; $comment = "Снятие наличных, карта *$($Matches[1])"
+            $amount      = [double]($Matches[2] -replace '[  ]', '' -replace ',', '.')
+            $reportedBal = [double]($Matches[3] -replace '[  ]', '' -replace ',', '.')
+        }
+
+        if ($txType) {
+            if ($null -ne $lastBal) {
+                # Balance right before THIS transaction, derived from the bank-reported post-balance.
+                $preActual = if ($txType -eq 'credit') { $reportedBal - $amount } else { $reportedBal + $amount }
+                $gap = $preActual - $lastBal
+                if ([Math]::Abs($gap) -gt 0.015) {
+                    # Unknown activity since our last known balance; reconcile up to pre-tx actual.
+                    $newRows.Add((New-UnknownRow $dt $gap $preActual))
+                    $unknownDelta++
+                }
+            }
+            # Operation row always ends at the bank-reported balance (avoids double-applying the amount).
+            $newBal = $reportedBal
             $inc = if ($txType -eq 'credit') { $amount } else { 0.0 }
             $xp  = if ($txType -eq 'debit')  { $amount } else { 0.0 }
             $newRows.Add((New-HtmlRow $txType $dt $newBal $inc $xp $comment))
