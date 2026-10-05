@@ -1,0 +1,21 @@
+# SMTP + Telegram-токен; образец — config.example.json
+config.json
+
+# Бинарники не храним: Microsoft.Exchange.WebServices.dll и установщики
+# драйвера модема лежат рядом со скриптом на машине шлюза
+*.dll
+*.exe
+
+# Private deployment settings and gateway data.
+/site.json
+/archive/
+/check/
+/log/
+/HUAWEI_Driver_*/
+/*.cer
+/backfill_ipd_*
+/AGENTS.md
+/CLAUDE.md
+/FINDINGS*.md
+/IDEAS*.md
+/docs/operations.md
