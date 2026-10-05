@@ -6,6 +6,9 @@ config.json
 *.dll
 *.exe
 
+# локальные настройки Claude Code и claude-switch (.env — с ключами)
+.claude/
+
 # Private deployment settings and gateway data.
 /site.json
 /archive/
