@@ -1,10 +1,15 @@
-﻿# Load configuration from config.json
+﻿# Tests dot-source this file for its functions: no config.json and no main loop then.
+$dotSourced = $MyInvocation.InvocationName -eq '.'
+
+# Load configuration from config.json
 $configPath = Join-Path $PSScriptRoot "config.json"
-if (-not (Test-Path $configPath)) {
-    Write-Host "ERROR: config.json not found at $configPath"
-    exit 1
+if (-not $dotSourced) {
+    if (-not (Test-Path $configPath)) {
+        Write-Host "ERROR: config.json not found at $configPath"
+        exit 1
+    }
+    $config = Get-Content $configPath -Raw | ConvertFrom-Json
 }
-$config = Get-Content $configPath -Raw | ConvertFrom-Json
 
 $email		= $config.email
 $mail_srv	= $config.mail_srv
@@ -178,16 +183,18 @@ function Update-HtmlArchive {
     # ── Sberbank ──────────────────────────────────────────────────────────────
     elseif ($sender -eq 'Sberbank') {
         $txType = $null; $amount = 0.0; $reportedBal = 0.0; $comment = ''
+        $ap = '(\d[\d\xA0 ]*(?:[.,]\d+)?)'         # amount sub-pattern, kopecks included
         $bp = 'Баланс:?\s*([\d\xA0 ]+[.,]?\d*)'   # balance sub-pattern
 
-        if      ($text -match "(?i)Зачисление\s+([\d\xA0 ]+)\S+\s+$bp")      { $txType='credit'; $comment='Зачисление' }
-        elseif  ($text -match "(?i)Перевод\s+([\d\xA0 ]+)\S+.*?$bp")         { $txType='credit'; $comment='Перевод (входящий)' }
-        elseif  ($text -match "(?i)Выдача\s+([\d\xA0 ]+)\S+.*?$bp")          { $txType='debit';  $comment='Выдача в банкомате' }
-        elseif  ($text -match "(?i)Списание\s+([\d\xA0 ]+)\S+\s+$bp")        { $txType='debit';  $comment='Списание' }
-        elseif  ($text -match "(?i)плата\s+\S+\s+([\d]+)\S+.*?$bp")          { $txType='debit';  $comment='Плата за уведомления' }
+        if      ($text -match "(?i)Зачисление\s+$ap\S+\s+$bp")      { $txType='credit'; $comment='Зачисление' }
+        elseif  ($text -match "(?i)Перевод\s+$ap\S+.*?$bp")         { $txType='credit'; $comment='Перевод (входящий)' }
+        elseif  ($text -match "(?i)Выдача\s+$ap\S+.*?$bp")          { $txType='debit';  $comment='Выдача в банкомате' }
+        elseif  ($text -match "(?i)Списание\s+$ap\S+\s+$bp")        { $txType='debit';  $comment='Списание' }
+        elseif  ($text -match "(?i)плата\s+\S+\s+$ap\S+.*?$bp")     { $txType='debit';  $comment='Плата за уведомления' }
 
         if ($txType) {
-            $amount      = [double]($Matches[1] -replace '[\xA0 ]', '')
+            # [double]'1234,56' silently gives 123456 (comma = thousands separator), so normalize first.
+            $amount      = [double]($Matches[1] -replace '[\xA0 ]', '' -replace ',', '.')
             $reportedBal = [double]($Matches[2] -replace '[\xA0 ]', '' -replace ',', '.')
             if ($null -ne $lastBal) {
                 # Balance right before THIS transaction, derived from the bank-reported post-balance.
@@ -647,6 +654,10 @@ function Process-SingleMessage {
 }
 
 function Process-IncompleteMultipart {
+    # The state changes below reach parts.json through Save-Parts in the main loop, which runs
+    # before any notification: a crash in between replays this flush from parts.json on restart,
+    # it cannot send twice (the parts themselves left the SIM in earlier iterations). Saving here
+    # instead would persist the removal before the message is archived and could lose it.
     [System.Collections.ArrayList]$incomplete = @()
     $currentTime = Get-Date
     
@@ -722,7 +733,16 @@ function Save-Parts {
             LastUpdate = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
         }
         $json = $pendingData | ConvertTo-Json -Depth 5
-        Out-File -FilePath $pendingPath -InputObject $json -Encoding UTF8
+        # Write aside and swap in one step: a kill or power loss mid-write must not leave
+        # a truncated parts.json, which Load-Parts would drop together with all pending parts.
+        $tmpPath = "$pendingPath.tmp"
+        Out-File -FilePath $tmpPath -InputObject $json -Encoding UTF8
+        if (Test-Path $pendingPath) {
+            # [NullString]: a plain $null reaches .NET as "" and Replace rejects it as a path.
+            [System.IO.File]::Replace($tmpPath, $pendingPath, [NullString]::Value)
+        } else {
+            [System.IO.File]::Move($tmpPath, $pendingPath)
+        }
     } catch {
         Write-Host "Error saving parts: $_"
     }
@@ -871,6 +891,21 @@ function Send-SmsTelegram {
     }
 }
 
+function Read-AtReply {
+    # Read until the modem sends a final result code (OK/ERROR) or the timeout elapses.
+    # Every command must consume its own final code: a late OK left over from an init
+    # command would otherwise end the AT+CMGL read before the message list arrives.
+    param($port, [int]$timeoutMs)
+    $reply = ""
+    $deadline = (Get-Date).AddMilliseconds($timeoutMs)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 100
+        $reply += $port.ReadExisting()
+        if ($reply -match "\r\n(OK|ERROR)\r\n") { break }
+    }
+    return $reply
+}
+
 # ── USB self-healing ─────────────────────────────────────────────────────────
 
 function Set-ModemPowerPolicy {
@@ -928,6 +963,8 @@ function Try-RestartRootHubs {
         Write-Host "Restart-RootHubs failed: $_"
     }
 }
+
+if ($dotSourced) { return }
 
 # Initialization
 $Script:ModemMissingCount  = 0
@@ -997,8 +1034,7 @@ while ($true) {
             )
             foreach ($cmd in $commands) {
                 $sp.Write("$cmd`r")
-                Start-Sleep -Milliseconds 500
-                $response = $sp.ReadExisting()
+                $response = Read-AtReply $sp 2000
             }
             
             # Process incomplete multipart messages
@@ -1009,13 +1045,7 @@ while ($true) {
             # wait elapses. A fixed 3s sleep + single ReadExisting truncated long
             # multi-SMS dumps -> PDU parse errors / lost messages.
             $sp.Write("AT+CMGL=4`r")  # 4 = all messages
-            $response = ""
-            $cmglDeadline = (Get-Date).AddSeconds(10)
-            while ((Get-Date) -lt $cmglDeadline) {
-                Start-Sleep -Milliseconds 300
-                $response += $sp.ReadExisting()
-                if ($response -match "\r\n(OK|ERROR)\r\n") { break }
-            }
+            $response = Read-AtReply $sp 10000
 
             # Heartbeat: mark healthy ONLY when the modem actually answered AT+CMGL
             # (final OK/ERROR or a +CMGL line). An enumerated-but-hung modem returns
