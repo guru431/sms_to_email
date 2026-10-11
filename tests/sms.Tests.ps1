@@ -60,11 +60,23 @@ BeforeAll {
         param([string[]]$chunks)
         $queue = [System.Collections.Generic.Queue[string]]::new()
         foreach ($c in $chunks) { $queue.Enqueue($c) }
-        $port = [pscustomobject]@{ Queue = $queue }
+        $port = [pscustomobject]@{ Queue = $queue; Sent = [System.Collections.Generic.List[string]]::new(); Discarded = 0 }
         $port | Add-Member -MemberType ScriptMethod -Name ReadExisting -Value {
             if ($this.Queue.Count -gt 0) { $this.Queue.Dequeue() } else { '' }
         }
+        $port | Add-Member -MemberType ScriptMethod -Name Write -Value { param($s) $this.Sent.Add($s) }
+        $port | Add-Member -MemberType ScriptMethod -Name DiscardInBuffer -Value { $this.Discarded++ }
         return $port
+    }
+
+    # Часть multipart-SMS в виде, который отдаёт Parse-PDU-Message.
+    function New-Part {
+        param([int]$ref, [int]$part, [string]$text, [int]$total = 2)
+        return @{
+            Index = $part; Phone = 'ETBANK.RU'; PhoneName = 'IP-Business'
+            Date = '2026.08.12'; Time = '10:47:46'; Text = $text
+            IsMultipart = $true; MultipartInfo = @{ Ref = $ref; Total = $total; Part = $part }
+        }
     }
 }
 
@@ -75,6 +87,19 @@ AfterAll {
 Describe 'Decode-7BitGSM' {
     It 'распаковывает септеты GSM 03.38' {
         Decode-7BitGSM (HexToBytes 'E8329BFD4697D9EC37') 10 | Should -Be 'hellohello'
+    }
+
+    It 'алфавит GSM, а не ASCII: @ $ _ и символы через escape 0x1B' {
+        Decode-7BitGSM (HexToBytes '00F4BB5D06096AA0081EB4E18537BE4D19') 19 | Should -BeExactly '@home $5 _x [a]€'
+    }
+
+    It '@ внутри имени отправителя не теряется' {
+        Decode-7BitGSM (HexToBytes '49B7F90D1086DD6B') 9 | Should -BeExactly 'Info@Bank'
+    }
+
+    It 'нулевой септет заполнения в конце не превращается в @' {
+        # 7 знаков в 7 байтах: восьмой септет — биты заполнения (длина адреса в целых байтах).
+        Decode-7BitGSM (HexToBytes '41E19058341E01') 8 | Should -BeExactly 'ABCDEFG'
     }
 }
 
@@ -129,6 +154,27 @@ Describe 'Read-AtReply' {
     }
 }
 
+Describe 'Remove-ModemMessage' {
+    It 'удалено только по OK модема, и этот OK прочитан до следующей команды' {
+        $port = New-FakePort @("AT+CMGD=3`r", '', "`r`nOK`r`n", "AT+CMGD=4`r`r`nOK`r`n")
+        Remove-ModemMessage $port 3 2000 | Should -BeTrue
+        Remove-ModemMessage $port 4 2000 | Should -BeTrue
+        $port.Sent -join '|' | Should -Be "AT+CMGD=3`r|AT+CMGD=4`r"
+    }
+
+    It 'ERROR модема — не удалено' {
+        $port = New-FakePort @("AT+CMGD=3`r`r`n+CMS ERROR: 321`r`n")
+        Remove-ModemMessage $port 3 200 | Should -BeFalse
+        $port.Discarded | Should -Be 0
+    }
+
+    It 'нет ответа — не удалено, буфер сброшен от запоздалого OK' {
+        $port = New-FakePort @()
+        Remove-ModemMessage $port 3 200 | Should -BeFalse
+        $port.Discarded | Should -Be 1
+    }
+}
+
 Describe 'Save-Parts / Load-Parts' {
     BeforeEach {
         Remove-Item -LiteralPath $pendingPath, "$pendingPath.tmp" -Recurse -Force -ErrorAction SilentlyContinue
@@ -139,20 +185,20 @@ Describe 'Save-Parts / Load-Parts' {
                 Timestamp = '2026-10-05 11:36:05'; LastUpdated = '2026-10-05 11:36:05'
             }
         }
-        $Script:ProcessedIncompleteIds = @{ 'A-Business_7' = '2026-10-05 11:30:00' }
+        $Script:ProcessedPdus = @{ 'A1B2C3' = '2026-10-05 11:30:00' }
     }
 
-    It 'после перезапуска восстанавливает недособранные части и уже отправленные id' {
+    It 'после перезапуска восстанавливает недособранные части и уже обработанные PDU' {
         Save-Parts @{}                      # первая запись создаёт parts.json,
         Save-Parts $Script:PendingMessages  # вторая заменяет существующий
         Test-Path "$pendingPath.tmp" | Should -BeFalse
-        $Script:PendingMessages = @{}; $Script:ProcessedIncompleteIds = @{}
+        $Script:PendingMessages = @{}; $Script:ProcessedPdus = @{}
         Load-Parts
         $p = $Script:PendingMessages['900_5']
         $p.ReceivedParts['1']  | Should -Be 'первая часть'
         $p.TotalParts          | Should -Be 2
         $p.OriginalIndices -join ',' | Should -Be '3'
-        $Script:ProcessedIncompleteIds['A-Business_7'] | Should -Be '2026-10-05 11:30:00'
+        $Script:ProcessedPdus['A1B2C3'] | Should -Be '2026-10-05 11:30:00'
     }
 
     It 'сбой записи оставляет прежний parts.json целым' {
@@ -163,6 +209,58 @@ Describe 'Save-Parts / Load-Parts' {
         $Script:PendingMessages = @{}
         Save-Parts $Script:PendingMessages
         [IO.File]::ReadAllText($pendingPath) | Should -Be $before
+    }
+}
+
+Describe 'Сборка multipart' {
+    BeforeEach {
+        $Script:PendingMessages = @{}
+        Remove-Item -LiteralPath $archivePath -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'просроченное сообщение уходит недособранным, в архиве — число пришедших частей' {
+        Process-MultipartMessage (New-Part 120 1 'Счет 4080. Списа') | Should -BeNullOrEmpty
+        $Script:PendingMessages['ETBANK.RU_120'].Timestamp = '2020-01-01 00:00:00'
+        $flushed = Process-IncompleteMultipart
+        $flushed.Count   | Should -Be 1
+        $flushed[0].Text | Should -Be 'Счет 4080. Списа[MISSING PART 2] [INCOMPLETE: 1/2 parts]'
+        Write-ArchiveFile $flushed[0]
+        Get-Content $archivePath -Encoding UTF8 | Should -Match '"IP-Business \(INCOMPLETE: 1/2\)"'
+    }
+
+    It 'часть, опоздавшая после отправки недособранного, не теряется' {
+        Process-MultipartMessage (New-Part 120 1 'Счет 4080. Списа') | Out-Null
+        $Script:PendingMessages['ETBANK.RU_120'].Timestamp = '2020-01-01 00:00:00'
+        Process-IncompleteMultipart | Out-Null
+        Process-MultipartMessage (New-Part 120 2 'ние 141.00 RUB.') | Should -BeNullOrEmpty
+        $Script:PendingMessages['ETBANK.RU_120'].ReceivedParts['2'] | Should -Be 'ние 141.00 RUB.'
+    }
+}
+
+Describe 'Cleanup-ProcessedPdus' {
+    It 'забывает PDU старше недели и не трогает недособранные части' {
+        Mock Get-Date { [datetime]'2026-10-11 12:00:00' }
+        $Script:ProcessedPdus = @{ 'OLD' = '2026-10-01 12:00:00'; 'NEW' = '2026-10-10 12:00:00'; 'BAD' = 'garbage' }
+        $Script:PendingMessages = @{ 'ETBANK.RU_120' = @{ LastUpdated = '2026-01-01 00:00:00' } }
+        Cleanup-ProcessedPdus
+        @($Script:ProcessedPdus.Keys) | Should -Be @('NEW')
+        $Script:PendingMessages.ContainsKey('ETBANK.RU_120') | Should -BeTrue
+    }
+}
+
+Describe 'Split-TelegramText' {
+    It 'короткий текст — одним сообщением без изменений' {
+        $text = "<b>SMS from 900</b>`n`n<b>2026.10.05 11:36:00</b>`nтекст`n"
+        $chunks = Split-TelegramText $text
+        $chunks.Count | Should -Be 1
+        $chunks[0]    | Should -BeExactly $text
+    }
+
+    It 'строка длиннее лимита режется по длине, но не внутри HTML-сущности' {
+        $line = ('a' * 7) + '&amp;' + ('b' * 10)   # сущность пересекает границу 10
+        $chunks = Split-TelegramText "head`n$line" 10
+        $chunks | ForEach-Object { $_.Length | Should -BeLessOrEqual 10 }
+        $chunks -join '|' | Should -BeExactly 'head|aaaaaaa|&amp;bbbbb|bbbbb'
     }
 }
 

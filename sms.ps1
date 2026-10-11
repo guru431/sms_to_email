@@ -49,7 +49,10 @@ $phoneBook = @{
 # Global variables for state management
 $Script:PendingMessages = @{}
 $Script:MaxWaitTime = 300  # Maximum wait time for parts (5 minutes)
-$Script:ProcessedIncompleteIds = @{}  # Track IDs of incomplete messages already sent
+# PDU hash -> when it was archived. A PDU still on the SIM because AT+CMGD did not go
+# through is re-read on the next pass: it is deleted again, not archived and sent twice.
+$Script:ProcessedPdus = @{}
+$Script:PduMemoryHours = 168  # a week: far longer than any modem outage before a retry
 
 function Get-ModemPort {
     # Search modem by friendly name
@@ -560,11 +563,17 @@ function Parse-PDU-Message {
 function Decode-7BitGSM {
     param([byte[]]$data, [int]$udl, [int]$bitOffset = 0)
 
+    # GSM 03.38 default alphabet indexed by septet value; 0x1B escapes into the extension
+    # table. It is not ASCII: '@' is 0x00, '$' 0x02, '_' 0x11, and '[' exists only escaped.
+    $alphabet  = '@£$¥èéùìòÇ' + "`n" + 'Øø' + "`r" + 'ÅåΔ_ΦΓΛΩΠΨΣΘΞ' + [char]0x1B +
+                 'ÆæßÉ !"#¤%&''()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà'
+    $extension = @{ 0x0A = "`f"; 0x14 = '^'; 0x28 = '{'; 0x29 = '}'; 0x2F = '\'
+                    0x3C = '['; 0x3D = '~'; 0x3E = ']'; 0x40 = '|'; 0x65 = '€' }
+
     # 7-bit unpacking with optional bit offset (for skipping UDH in multipart)
-    $septets = $udl
     $bits = New-Object System.Collections.BitArray -ArgumentList (,$data)
-    $text = ""
-    for ($i = 0; $i -lt $septets; $i++) {
+    $septets = [System.Collections.Generic.List[int]]::new()
+    for ($i = 0; $i -lt $udl; $i++) {
         $charBits = 0
         for ($j = 0; $j -lt 7; $j++) {
             $bitIndex = $bitOffset + ($i * 7) + $j
@@ -572,9 +581,26 @@ function Decode-7BitGSM {
                 $charBits = $charBits -bor (1 -shl $j)
             }
         }
-        $text += [char]$charBits
+        $septets.Add($charBits)
     }
-    return $text.TrimEnd([char]0)
+    # Trailing zero septets are fill bits (an address length counted in whole octets),
+    # not '@': trimmed as before, when they decoded to NUL.
+    while ($septets.Count -gt 0 -and $septets[$septets.Count - 1] -eq 0) {
+        $septets.RemoveAt($septets.Count - 1)
+    }
+
+    $text = [System.Text.StringBuilder]::new()
+    for ($i = 0; $i -lt $septets.Count; $i++) {
+        if ($septets[$i] -ne 0x1B) {
+            [void]$text.Append($alphabet[$septets[$i]])
+        } elseif ($i + 1 -lt $septets.Count) {
+            $i++
+            # An unknown extension code reads as its default-alphabet character (GSM 03.38).
+            if ($extension.ContainsKey($septets[$i])) { [void]$text.Append($extension[$septets[$i]]) }
+            else { [void]$text.Append($alphabet[$septets[$i]]) }
+        }
+    }
+    return $text.ToString()
 }
 
 function Process-MultipartMessage {
@@ -583,12 +609,8 @@ function Process-MultipartMessage {
     $multipart = $message.MultipartInfo
     $messageId = "$($message.Phone)_$($multipart.Ref)"
 
-    # Skip if this multipart ID was already processed as incomplete
-    if ($Script:ProcessedIncompleteIds.ContainsKey($messageId)) {
-        Write-Host "Skipping already-processed incomplete message: $messageId"
-        return $null
-    }
-
+    # A part arriving after its message was flushed as incomplete starts a new pending entry
+    # and goes out as a fragment: skipping it lost the parts that came 8-12 min late (Aug 2026).
     if (-not $Script:PendingMessages.ContainsKey($messageId)) {
         $Script:PendingMessages[$messageId] = @{
             Phone = $message.Phone
@@ -687,12 +709,11 @@ function Process-IncompleteMultipart {
                 IsMerged = $true
                 OriginalIndices = $pending.OriginalIndices
                 IsIncomplete = $true
+                ReceivedParts = $pending.ReceivedParts  # for the "(INCOMPLETE: k/n)" archive label
+                TotalParts = $pending.TotalParts
             }
-            
-            $incomplete.Add($incompleteMsg) | Out-Null
 
-            # Track as processed so we don't re-create it from same PDU in modem
-            $Script:ProcessedIncompleteIds[$messageId] = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+            $incomplete.Add($incompleteMsg) | Out-Null
 
             # Remove from pending
             $Script:PendingMessages.Remove($messageId)
@@ -701,25 +722,28 @@ function Process-IncompleteMultipart {
     return ,$incomplete
 }
 
-function Cleanup-OldParts {
-    $currentTime = Get-Date
-    foreach ($messageId in @($Script:PendingMessages.Keys)) {
-        $pending = $Script:PendingMessages[$messageId]
-        $timeDiff = ($currentTime - [datetime]::ParseExact($pending.LastUpdated, "yyyy-MM-dd HH:mm:ss", $null)).TotalSeconds
-        if ($timeDiff -gt ($Script:MaxWaitTime * 2)) {
-            $Script:PendingMessages.Remove($messageId)
-        }
+function Get-PduKey {
+    param([string]$pdu)
+    $sha = [System.Security.Cryptography.SHA1]::Create()
+    try {
+        return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($pdu))) -replace '-', ''
+    } finally {
+        $sha.Dispose()
     }
-    # Prune ProcessedIncompleteIds so it does not grow unbounded and a message ref
-    # can be reused later. Entries are timestamps; drop those older than 2x MaxWaitTime.
-    foreach ($procId in @($Script:ProcessedIncompleteIds.Keys)) {
+}
+
+function Cleanup-ProcessedPdus {
+    # Pending parts are not dropped by age: Process-IncompleteMultipart flushes them to the
+    # archive. Dropping them here while the modem was missing lost parts already off the SIM.
+    $currentTime = Get-Date
+    foreach ($pduKey in @($Script:ProcessedPdus.Keys)) {
         try {
-            $procAge = ($currentTime - [datetime]::ParseExact($Script:ProcessedIncompleteIds[$procId], "yyyy-MM-dd HH:mm:ss", $null)).TotalSeconds
-            if ($procAge -gt ($Script:MaxWaitTime * 2)) {
-                $Script:ProcessedIncompleteIds.Remove($procId)
+            $age = ($currentTime - [datetime]::ParseExact($Script:ProcessedPdus[$pduKey], "yyyy-MM-dd HH:mm:ss", $null)).TotalHours
+            if ($age -gt $Script:PduMemoryHours) {
+                $Script:ProcessedPdus.Remove($pduKey)
             }
         } catch {
-            $Script:ProcessedIncompleteIds.Remove($procId)
+            $Script:ProcessedPdus.Remove($pduKey)
         }
     }
 }
@@ -729,7 +753,7 @@ function Save-Parts {
     try {
         $pendingData = @{
             PendingMessages = $parts
-            ProcessedIncompleteIds = $Script:ProcessedIncompleteIds
+            ProcessedPdus = $Script:ProcessedPdus
             LastUpdate = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
         }
         $json = $pendingData | ConvertTo-Json -Depth 5
@@ -785,12 +809,12 @@ function Load-Parts {
                 }
             }
 
-            # Restore already-processed incomplete IDs so a restart does not re-send
-            # multipart fragments that were already flushed as incomplete.
-            if ($data.ProcessedIncompleteIds) {
-                $Script:ProcessedIncompleteIds = @{}
-                foreach ($procProp in $data.ProcessedIncompleteIds.PSObject.Properties) {
-                    $Script:ProcessedIncompleteIds[$procProp.Name] = $procProp.Value
+            # Restore archived PDUs so a restart does not archive and send again what is
+            # still on the SIM after a failed AT+CMGD.
+            if ($data.ProcessedPdus) {
+                $Script:ProcessedPdus = @{}
+                foreach ($pduProp in $data.ProcessedPdus.PSObject.Properties) {
+                    $Script:ProcessedPdus[$pduProp.Name] = $pduProp.Value
                 }
             }
         }
@@ -844,6 +868,32 @@ function Format-TelegramText {
     return $text
 }
 
+function Split-TelegramText {
+    # Telegram rejects a message over 4096 chars. Split on line breaks; a single line over
+    # the limit is cut by length, never inside an HTML entity or a surrogate pair.
+    param([string]$text, [int]$maxLen = 4096)
+    $chunks = [System.Collections.Generic.List[string]]::new()
+    $chunk = ""
+    foreach ($line in $text -split "`n") {
+        if ($chunk.Length -gt 0 -and ($chunk.Length + $line.Length + 1) -gt $maxLen) {
+            $chunks.Add($chunk)
+            $chunk = ""
+        }
+        while ($line.Length -gt $maxLen) {
+            $cut = $maxLen
+            $amp = $line.LastIndexOf('&', $cut - 1)
+            if ($amp -gt 0 -and $line.IndexOf(';', $amp) -ge $cut) { $cut = $amp }
+            if ([char]::IsHighSurrogate($line[$cut - 1])) { $cut-- }
+            $chunks.Add($line.Substring(0, $cut))
+            $line = $line.Substring($cut)
+        }
+        if ($chunk.Length -gt 0) { $chunk += "`n" }
+        $chunk += $line
+    }
+    if ($chunk.Length -gt 0) { $chunks.Add($chunk) }
+    return ,$chunks
+}
+
 function Send-SmsTelegram {
     param([array]$messages)
     try {
@@ -855,35 +905,27 @@ function Send-SmsTelegram {
         $sender = $messages[0].PhoneName -replace '[\x00-\x1F\x7F-\x9F]', ''
         $url = "https://api.telegram.org/bot" + $tg_token + "/sendMessage"
 
-        # Telegram limit: 4096 chars per message
-        $maxLen = 4096
-        $chunks = @()
-        if ($text.Length -le $maxLen) {
-            $chunks += $text
-        } else {
-            $lines = $text -split "`n"
-            $chunk = ""
-            foreach ($line in $lines) {
-                if (($chunk.Length + $line.Length + 1) -gt $maxLen -and $chunk.Length -gt 0) {
-                    $chunks += $chunk
-                    $chunk = ""
-                }
-                if ($chunk.Length -gt 0) { $chunk += "`n" }
-                $chunk += $line
-            }
-            if ($chunk.Length -gt 0) { $chunks += $chunk }
-        }
-
-        foreach ($chunk in $chunks) {
+        $chunks = Split-TelegramText $text
+        # A failed chunk does not stop the rest: the notification counts as sent if any
+        # chunk got through, and the lost ones are named in the log.
+        $sent = 0
+        for ($n = 0; $n -lt $chunks.Count; $n++) {
             $body = @{
                 chat_id    = $tg_chat_id
-                text       = $chunk
+                text       = $chunks[$n]
                 parse_mode = "HTML"
             } | ConvertTo-Json
             $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
-            Invoke-RestMethod -Uri $url -Method Post -Body $bodyBytes -ContentType "application/json; charset=utf-8" | Out-Null
+            try {
+                Invoke-RestMethod -Uri $url -Method Post -Body $bodyBytes -ContentType "application/json; charset=utf-8" | Out-Null
+                $sent++
+            } catch {
+                Write-Host "Failed to send Telegram chunk $($n + 1)/$($chunks.Count): $_"
+                Write-LogFile "[$(Get-Date -Format 'u')] TELEGRAM CHUNK FAILED $($n + 1)/$($chunks.Count) for $sender : $_"
+            }
         }
-        Write-Host "Telegram sent successfully for $sender"
+        if ($sent -eq 0) { return $false }
+        Write-Host "Telegram sent ($sent/$($chunks.Count) chunks) for $sender"
         return $true
     } catch {
         Write-Host "Failed to send Telegram: $_"
@@ -904,6 +946,28 @@ function Read-AtReply {
         if ($reply -match "\r\n(OK|ERROR)\r\n") { break }
     }
     return $reply
+}
+
+function Remove-ModemMessage {
+    # AT+CMGD erases the SMS from the SIM for good: report it deleted only on the modem's OK.
+    # A reply that never came is dropped from the buffer so a late OK cannot end the next
+    # command's read; the SMS, if still there, is re-read and deleted again (ProcessedPdus).
+    param($port, [int]$index, [int]$timeoutMs = 5000)
+    $port.Write("AT+CMGD=$index`r")
+    $reply = Read-AtReply $port $timeoutMs
+    if ($reply -match "\r\nOK\r\n") {
+        Write-Host "Deleted message index $index"
+        return $true
+    }
+    if ($reply -match "ERROR") {
+        Write-Host "WARNING: Failed to delete index $index : $reply"
+        Write-LogFile "[$(Get-Date -Format 'u')] DELETE FAILED index $index : $reply"
+    } else {
+        $port.DiscardInBuffer()
+        Write-Host "WARNING: No reply to deleting index $index"
+        Write-LogFile "[$(Get-Date -Format 'u')] DELETE NO REPLY index $index : $reply"
+    }
+    return $false
 }
 
 # ── USB self-healing ─────────────────────────────────────────────────────────
@@ -978,9 +1042,8 @@ while ($true) {
     $currentTime = Get-Date -Format 'HH:mm:ss'
     Write-Host "[$currentTime] Checking for messages... (Pending: $($Script:PendingMessages.Count))"
     
-    # Cleanup old parts
-    Cleanup-OldParts
-    
+    Cleanup-ProcessedPdus
+
     $portName = Get-ModemPort
     if ($portName) {
         # NOTE: heartbeat is NOT refreshed here. Finding a COM device only proves the
@@ -1036,10 +1099,7 @@ while ($true) {
                 $sp.Write("$cmd`r")
                 $response = Read-AtReply $sp 2000
             }
-            
-            # Process incomplete multipart messages
-            $incompleteMessages = Process-IncompleteMultipart
-            
+
             # Check for messages in PDU mode.
             # Read until the modem returns a final result code (OK/ERROR) or a max
             # wait elapses. A fixed 3s sleep + single ReadExisting truncated long
@@ -1056,6 +1116,7 @@ while ($true) {
 
             $readyMessages   = @{}   # Group by sender
             $indicesToDelete = @()   # Modem indices safe to delete (after archive)
+            $newPduKeys      = @()   # PDUs read for the first time, remembered once archived
 
             if ($response -match "\+CMGL:") {
                 Write-Host "Found PDU messages, processing..."
@@ -1074,7 +1135,14 @@ while ($true) {
                     if ($rawMsg -match '\+CMGL:\s*(\d+),(\d+),[^,]*,(\d+)\s*([0-9A-Fa-f]+)') {
                         $index = [int]$matches[1]
                         $pduData = $matches[4].Trim() -replace '\s', ''
-                        
+                        $pduKey = Get-PduKey $pduData
+                        if ($Script:ProcessedPdus.ContainsKey($pduKey)) {
+                            Write-Host "Index $index was processed before and its deletion failed: deleting again"
+                            $indicesToDelete += $index
+                            continue
+                        }
+                        $newPduKeys += $pduKey
+
                         $messageInfo = Parse-PDU-Message $pduData $index
                         if (-not $messageInfo) {
                             $indicesToDelete += $index
@@ -1114,7 +1182,10 @@ while ($true) {
                 Write-LogFile "= = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = = "
             }
 
-            # Add incomplete messages to ready (grouped by sender) — always, even if no CMGL messages
+            # Flush overdue multipart messages only after this pass's parts were added: flushing
+            # before AT+CMGL split a message whose missing part arrived in this very read.
+            # Add them to ready (grouped by sender) — always, even if no CMGL messages
+            $incompleteMessages = Process-IncompleteMultipart
             if ($incompleteMessages.Count -gt 0) {
                 foreach ($incompleteMsg in $incompleteMessages) {
                     $sender = $incompleteMsg.PhoneName
@@ -1152,21 +1223,21 @@ while ($true) {
                 }
             }
 
+            # Remember the PDUs now that they are archived (multipart parts: saved in pending),
+            # before deleting: one still on the SIM after a failed AT+CMGD is not sent twice.
+            if ($newPduKeys.Count -gt 0) {
+                $now = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+                foreach ($pduKey in $newPduKeys) { $Script:ProcessedPdus[$pduKey] = $now }
+                Save-Parts $Script:PendingMessages
+            }
+
             # Delete processed messages from the modem LAST — only after they have been
             # archived (and a notification attempted). Deleting before send/archive risked
             # losing SMS on notification failure.
             if ($indicesToDelete.Count -gt 0) {
                 $uniqueIndicesToDelete = $indicesToDelete | Sort-Object | Get-Unique
                 foreach ($indexToDelete in $uniqueIndicesToDelete) {
-                    $sp.Write("AT+CMGD=$indexToDelete`r")
-                    Start-Sleep -Milliseconds 1000
-                    $delResponse = $sp.ReadExisting()
-                    if ($delResponse -match "ERROR") {
-                        Write-Host "WARNING: Failed to delete index $indexToDelete : $delResponse"
-                        Write-LogFile "[$(Get-Date -Format 'u')] DELETE FAILED index $indexToDelete : $delResponse"
-                    } else {
-                        Write-Host "Deleted message index $indexToDelete"
-                    }
+                    Remove-ModemMessage $sp $indexToDelete | Out-Null
                 }
             }
         }
