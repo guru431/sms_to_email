@@ -175,6 +175,32 @@ Describe 'Remove-ModemMessage' {
     }
 }
 
+Describe 'Get-ModemPort' {
+    BeforeAll {
+        $modemFriendlyName = 'HUAWEI Mobile Connect - 3G PC UI Interface*'   # как в config.json
+        function New-Device { param($name) [pscustomobject]@{ InstanceId = 'USB\VID_12D1&PID_1001&MI_00\6&1'; Name = $name } }
+    }
+
+    It 'имя устройства без (COMn) — не порт: модем не найден' {
+        # Так 2026-10-06 «нашёлся» порт «USB Mass Storage Device» и обнулил счёт пропусков модема.
+        Mock Get-PnpDevice { New-Device 'HUAWEI Mobile Connect - 3G Modem'; New-Device 'USB Mass Storage Device' }
+        Get-ModemPort | Should -BeNullOrEmpty
+    }
+
+    It 'порт берётся из имени устройства с (COMn), сколько бы устройств ни нашлось' {
+        Mock Get-PnpDevice { New-Device 'USB Mass Storage Device'; New-Device 'HUAWEI Mobile Connect - 3G PC UI Interface (COM5)' }
+        Get-ModemPort | Should -Be 'COM5'
+    }
+}
+
+Describe 'Test-ParseGiveUp' {
+    It 'неразобранное SMS удаляется только на третьей неудаче того же PDU' {
+        $Script:ParseFailures = @{}
+        (1..3 | ForEach-Object { Test-ParseGiveUp 'PDU1' }) -join ',' | Should -Be 'False,False,True'
+        Test-ParseGiveUp 'PDU2' | Should -BeFalse
+    }
+}
+
 Describe 'Save-Parts / Load-Parts' {
     BeforeEach {
         Remove-Item -LiteralPath $pendingPath, "$pendingPath.tmp" -Recurse -Force -ErrorAction SilentlyContinue

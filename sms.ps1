@@ -53,20 +53,19 @@ $Script:MaxWaitTime = 300  # Maximum wait time for parts (5 minutes)
 # through is re-read on the next pass: it is deleted again, not archived and sent twice.
 $Script:ProcessedPdus = @{}
 $Script:PduMemoryHours = 168  # a week: far longer than any modem outage before a retry
+# PDU hash -> failed parses. An SMS that did not parse stays on the SIM to be read again.
+$Script:ParseFailures = @{}
+$Script:MaxParseAttempts = 3
 
 function Get-ModemPort {
-    # Search modem by friendly name
-    $modem = Get-PnpDevice -Status OK -FriendlyName $modemFriendlyName -ErrorAction SilentlyContinue
-    if ($modem) {
-        return $modem.Name.Split(@("(",")"))[1]
-    }
-    # Alternative search by USB VID/PID
-    $modem = Get-PnpDevice -Status OK | Where-Object { 
-        $_.InstanceId -like "USB\VID_12D1*" -or 
-        $_.InstanceId -like "USB\VID_12D1&PID_1003*"
-    }
-    if ($modem) {
-        return $modem.Name.Split(@("(",")"))[1]
+    # Search modem by friendly name, then by USB VID. Only "(COMn)" in a device name is a port:
+    # the VID search also finds the modem's mass-storage and modem-class devices, and their
+    # names taken for a port (Jul, Oct 2026) reset the missing count the USB self-healing needs.
+    foreach ($search in { Get-PnpDevice -Status OK -FriendlyName $modemFriendlyName -ErrorAction SilentlyContinue },
+                        { Get-PnpDevice -Status OK | Where-Object { $_.InstanceId -like "USB\VID_12D1*" } }) {
+        foreach ($d in & $search) {
+            if ($d.Name -match '\((COM\d+)\)') { return $Matches[1] }
+        }
     }
     return $null
 }
@@ -555,7 +554,9 @@ function Parse-PDU-Message {
         $message.MultipartInfo = $multipartInfo
         return $message
     } catch {
+        # Logged, not just printed: the console of the scheduled task is seen by no one.
         Write-Host "Error parsing PDU: $_"
+        Write-LogFile "[$(Get-Date -Format 'u')] PDU PARSE ERROR index $index : $_"
         return $null
     }
 }
@@ -732,6 +733,16 @@ function Get-PduKey {
     }
 }
 
+function Test-ParseGiveUp {
+    # Counts a failed parse of the PDU; true on the MaxParseAttempts-th one, when the SMS is
+    # deleted after all. Deleting on the first failure lost a T-Bank SMS on 2026-10-06 whose
+    # PDU parses fine; one that never parses must not stay on the SIM forever, and its hex
+    # stays in the raw AT+CMGL dump of the log.
+    param([string]$pduKey)
+    $Script:ParseFailures[$pduKey] = 1 + [int]$Script:ParseFailures[$pduKey]
+    return $Script:ParseFailures[$pduKey] -ge $Script:MaxParseAttempts
+}
+
 function Cleanup-ProcessedPdus {
     # Pending parts are not dropped by age: Process-IncompleteMultipart flushes them to the
     # archive. Dropping them here while the modem was missing lost parts already off the SIM.
@@ -825,6 +836,7 @@ function Load-Parts {
 
 function Send-SmsEmail {
     param([array]$messages)
+    $mes = $null; $smtp = $null
     try {
         if ($messages.Count -eq 0) { return $false }
         $sender = $messages[0].PhoneName -replace '[\x00-\x1F\x7F-\x9F]', ''
@@ -852,6 +864,10 @@ function Send-SmsEmail {
     } catch {
         Write-Host "Failed to send email: $_"
         return $false
+    } finally {
+        # SmtpClient holds its connection until disposed: the loop never ends, so free it.
+        if ($mes) { $mes.Dispose() }
+        if ($smtp) { $smtp.Dispose() }
     }
 }
 
@@ -1141,13 +1157,18 @@ while ($true) {
                             $indicesToDelete += $index
                             continue
                         }
-                        $newPduKeys += $pduKey
-
                         $messageInfo = Parse-PDU-Message $pduData $index
                         if (-not $messageInfo) {
-                            $indicesToDelete += $index
+                            $giveUp = Test-ParseGiveUp $pduKey
+                            Write-LogFile "[$(Get-Date -Format 'u')] PARSE FAILED index $index, attempt $($Script:ParseFailures[$pduKey])/$($Script:MaxParseAttempts)$(if ($giveUp) { ' - deleting' })"
+                            if ($giveUp) {
+                                $newPduKeys += $pduKey
+                                $indicesToDelete += $index
+                            }
                             continue
                         }
+                        $Script:ParseFailures.Remove($pduKey)
+                        $newPduKeys += $pduKey
                         Write-LogFile ""
                         Write-LogFile "--------------------------------------------------"
                         Write-LogFile ""
