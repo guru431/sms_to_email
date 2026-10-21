@@ -1,0 +1,420 @@
+{
+  "about": "Обезличенные примеры банковских SMS и ожидаемый разбор шлюзом и CRM.",
+  "cases": [
+    {
+      "id": "alfa-credit-payer",
+      "bank": "Alfa-Bank",
+      "text": "Postupilo 15000.00 schet *0001 ot OOO \"ROMASHKA\" schet *0002. Ostatok 27000.00",
+      "gateway": {
+        "css": "credit",
+        "amount": 15000.0,
+        "balance": 27000.00,
+        "comment": "Поступление от OOO \"ROMASHKA\""
+      },
+      "crm": {
+        "direction": "credit",
+        "amount": 15000.0,
+        "balance": 27000.00,
+        "payer": "OOO \"ROMASHKA\""
+      }
+    },
+    {
+      "id": "alfa-credit-payer-no-account",
+      "bank": "Alfa-Bank",
+      "text": "Postupilo 7000.00 schet *0001 ot PAO SOFTLAJN. Ostatok 85108.97",
+      "gateway": {
+        "css": "credit",
+        "amount": 7000.0,
+        "balance": 85108.97,
+        "comment": "Поступление от PAO SOFTLAJN"
+      },
+      "crm": {
+        "direction": "credit",
+        "amount": 7000.0,
+        "balance": 85108.97,
+        "payer": "PAO SOFTLAJN"
+      }
+    },
+    {
+      "id": "alfa-credit-no-payer",
+      "bank": "Alfa-Bank",
+      "text": "Postupilo 10.00 schet *0001. Ostatok 110.00",
+      "gateway": {
+        "css": "credit",
+        "amount": 10.0,
+        "balance": 110.0,
+        "comment": "Поступление"
+      },
+      "crm": {
+        "direction": "credit",
+        "amount": 10.0,
+        "balance": 110.0,
+        "payer": null
+      }
+    },
+    {
+      "id": "alfa-debit-star-account",
+      "bank": "Alfa-Bank",
+      "text": "Spisano 2500.00 schet *0001 p/p No.17 ot 07.05.26 v adres OOO \"VEKTOR\" schet *0003. Ostatok 1000.00",
+      "gateway": {
+        "css": "debit",
+        "amount": 2500.0,
+        "balance": 1000.0,
+        "comment": "Списание: OOO \"VEKTOR\""
+      },
+      "crm": {
+        "direction": "debit",
+        "amount": 2500.0,
+        "balance": 1000.0,
+        "payer": "OOO \"VEKTOR\""
+      },
+      "note": "формат до июня 2026"
+    },
+    {
+      "id": "alfa-debit-plain-account",
+      "bank": "Alfa-Bank",
+      "text": "Spisano 750.00 schet *0001 p/p No.52 ot 01.07.26 v adres AO \"Alfa-Bank\" schet 0003. Ostatok 1550.00",
+      "gateway": {
+        "css": "debit",
+        "amount": 750.0,
+        "balance": 1550.00,
+        "comment": "Списание: AO \"Alfa-Bank\""
+      },
+      "crm": {
+        "direction": "debit",
+        "amount": 750.0,
+        "balance": 1550.00,
+        "payer": "AO \"Alfa-Bank\""
+      },
+      "note": "с июня 2026: счёт получателя без звёздочки; шлюз до 21.10.2026 таких не брал"
+    },
+    {
+      "id": "alfa-debit-recipient-account",
+      "bank": "Alfa-Bank",
+      "text": "Spisano 10440.00 schet *0001 p/p No.23 ot 17.06.26 v adres Ivanova Anna Petrovna schet (RecipientAccount). Ostatok 21379.07",
+      "gateway": {
+        "css": "debit",
+        "amount": 10440.0,
+        "balance": 21379.07,
+        "comment": "Списание: Ivanova Anna Petrovna"
+      },
+      "crm": {
+        "direction": "debit",
+        "amount": 10440.0,
+        "balance": 21379.07
+      },
+      "note": "CRM оставляет «schet (RecipientAccount)» в имени получателя: расход, к оплатам клиентов не относится"
+    },
+    {
+      "id": "alfa-debit-payee-with-dots",
+      "bank": "Alfa-Bank",
+      "text": "Spisano 119779.64 schet *0001 p/p No.67 ot 17.08.26 v adres IP Petrov B. A. schet 1011. Ostatok 29071.70",
+      "gateway": {
+        "css": "debit",
+        "amount": 119779.64,
+        "balance": 29071.7,
+        "comment": "Списание: IP Petrov B. A."
+      },
+      "crm": {
+        "direction": "debit",
+        "amount": 119779.64,
+        "balance": 29071.7
+      }
+    },
+    {
+      "id": "alfa-debit-no-payee",
+      "bank": "Alfa-Bank",
+      "text": "Spisanie 1200.50 schet *0001 MAGAZIN. Ostatok 83908.47",
+      "gateway": {
+        "css": "debit",
+        "amount": 1200.5,
+        "balance": 83908.47,
+        "comment": "Списание"
+      },
+      "crm": {
+        "direction": "debit",
+        "amount": 1200.5,
+        "balance": 83908.47,
+        "payer": null
+      }
+    },
+    {
+      "id": "alfa-not-money",
+      "bank": "Alfa-Bank",
+      "text": "Kod dlya vhoda v Alfa-Biznes: 1234",
+      "gateway": null,
+      "crm": null
+    },
+    {
+      "id": "sber-credit-comma",
+      "bank": "Sberbank",
+      "text": "СЧЁТ0001 11:36 Зачисление 1 234,56р Баланс: 10 000,00р",
+      "gateway": {
+        "css": "credit",
+        "amount": 1234.56,
+        "balance": 10000.0,
+        "comment": "Зачисление"
+      },
+      "crm": {
+        "direction": "credit",
+        "amount": 1234.56,
+        "balance": 10000.0,
+        "payer": null
+      }
+    },
+    {
+      "id": "sber-credit-nbsp",
+      "bank": "Sberbank",
+      "text": "СЧЁТ0001 11:36 Зачисление 60\u00a0000р Баланс: 60\u00a0052.78р",
+      "gateway": {
+        "css": "credit",
+        "amount": 60000.0,
+        "balance": 60052.78,
+        "comment": "Зачисление"
+      },
+      "crm": {
+        "direction": "credit",
+        "amount": 60000.0,
+        "balance": 60052.78,
+        "payer": null
+      }
+    },
+    {
+      "id": "sber-credit-from",
+      "bank": "Sberbank",
+      "text": "СЧЁТ0001 13:23 Зачисление 20 000р от Петров И. Баланс: 20 032.78р",
+      "gateway": {
+        "css": "credit",
+        "amount": 20000.0,
+        "balance": 20032.78,
+        "comment": "Зачисление от Петров И."
+      },
+      "crm": {
+        "direction": "credit",
+        "amount": 20000.0,
+        "balance": 20032.78,
+        "payer": "Петров И"
+      },
+      "note": "формат CRM; шлюз до 21.10.2026 его не брал"
+    },
+    {
+      "id": "sber-credit-atm",
+      "bank": "Sberbank",
+      "text": "MIR-0000 11:07 зачисление 15 000р ATM 60000000 Баланс: 16 054.31р",
+      "gateway": {
+        "css": "credit",
+        "amount": 15000.0,
+        "balance": 16054.31,
+        "comment": "Зачисление"
+      },
+      "crm": null,
+      "note": "взнос в банкомате: CRM не берёт (номер карты, а не счёта), операция приходит в CRM из HTML-выписки"
+    },
+    {
+      "id": "sber-atm-withdrawal",
+      "bank": "Sberbank",
+      "text": "MIR-0000 09:44 Выдача 60\u00a0000р ATM 60000000 Баланс: 52.78р",
+      "gateway": {
+        "css": "debit",
+        "amount": 60000.0,
+        "balance": 52.78,
+        "comment": "Выдача в банкомате"
+      },
+      "crm": null,
+      "note": "CRM не берёт, операция приходит в CRM из HTML-выписки"
+    },
+    {
+      "id": "sber-transfer-in",
+      "bank": "Sberbank",
+      "text": "СЧЁТ0001 09:07 Перевод 300.50р от Иван И. Баланс: 1 300.50р",
+      "gateway": {
+        "css": "credit",
+        "amount": 300.5,
+        "balance": 1300.5,
+        "comment": "Перевод (входящий)"
+      },
+      "crm": null,
+      "note": "CRM не берёт, операция приходит в CRM из HTML-выписки"
+    },
+    {
+      "id": "sber-notification-fee",
+      "bank": "Sberbank",
+      "text": "СЧЁТ0001 03:27 Оплата уведомлений 59р до 06.08.25. Баланс: 4953,78р",
+      "gateway": {
+        "css": "debit",
+        "amount": 59.0,
+        "balance": 4953.78,
+        "comment": "Плата за уведомления"
+      },
+      "crm": null,
+      "note": "CRM не берёт, операция приходит в CRM из HTML-выписки"
+    },
+    {
+      "id": "sber-debit",
+      "bank": "Sberbank",
+      "text": "СЧЁТ0001 10:00 Списание 1 000р Баланс: 500.00р",
+      "gateway": {
+        "css": "debit",
+        "amount": 1000.0,
+        "balance": 500.0,
+        "comment": "Списание"
+      },
+      "crm": {
+        "direction": "debit",
+        "amount": 1000.0,
+        "balance": 500.0,
+        "payer": null
+      }
+    },
+    {
+      "id": "sber-purchase",
+      "bank": "Sberbank",
+      "text": "MIR-0000 11:00 Покупка 1328р SHOP Баланс: 35 642.79р",
+      "gateway": null,
+      "crm": null,
+      "note": "покупки не разбирает никто: шлюз помечает такую SMS «формат не распознан»"
+    },
+    {
+      "id": "sber-login",
+      "bank": "Sberbank",
+      "text": "Вход в СберБанк Онлайн в 19:14 по московскому времени. Если входили не вы, позвоните на 900",
+      "gateway": null,
+      "crm": null
+    },
+    {
+      "id": "ipd-credit",
+      "bank": "IP-Business",
+      "text": "ИП Петрова Анна. Cчет 40802810000000000000. Зачисление 48600.00 RUB. Контрагент ООО \"РОМАШКА\".",
+      "gateway": {
+        "css": "credit",
+        "amount": 48600.0,
+        "balance": null,
+        "comment": "Поступление от ООО \"РОМАШКА\""
+      },
+      "crm": {
+        "direction": "credit",
+        "amount": 48600.0,
+        "balance": null,
+        "payer": "ООО \"РОМАШКА\""
+      },
+      "note": "«Cчет» с латинской C"
+    },
+    {
+      "id": "ipd-debit",
+      "bank": "IP-Business",
+      "text": "Петрова Анна (ИП). Cчет 40802810000000000000. Списание 900.00 RUB. Контрагент КБ \"БАНК\" (АО).",
+      "gateway": {
+        "css": "debit",
+        "amount": 900.0,
+        "balance": null,
+        "comment": "Списание: КБ \"БАНК\" (АО)"
+      },
+      "crm": {
+        "direction": "debit",
+        "amount": 900.0,
+        "balance": null,
+        "payer": "КБ \"БАНК\" (АО)"
+      }
+    },
+    {
+      "id": "ipd-snapshot",
+      "bank": "IP-Business",
+      "text": "Счет 40802810000000000000. Остаток 22698.04 RUB.",
+      "gateway": {
+        "css": "snapshot",
+        "amount": 0.0,
+        "balance": 22698.04,
+        "comment": ""
+      },
+      "crm": {
+        "direction": "snapshot",
+        "amount": null,
+        "balance": 22698.04,
+        "payer": null
+      }
+    },
+    {
+      "id": "ipd-subscription-notice",
+      "bank": "IP-Business",
+      "text": "Петрова Анна (ИП). Списание абонентской платы за период с 01.06.2025 по 30.06.2025. Договор активен 01.06.2025.",
+      "gateway": null,
+      "crm": null,
+      "note": "суммы нет: не операция"
+    },
+    {
+      "id": "tbank-topup-rub",
+      "bank": "T-Bank",
+      "text": "Пополнение. Счет RUB. 40100 RUB.\u00a0Др. банк. Доступно 40100 RUB",
+      "gateway": {
+        "css": "credit",
+        "amount": 40100.0,
+        "balance": 40100.0,
+        "comment": "Пополнение (перевод с другого счёта)"
+      },
+      "crm": {
+        "direction": "credit",
+        "amount": 40100.0,
+        "balance": 40100.0,
+        "payer": null
+      }
+    },
+    {
+      "id": "tbank-topup-sign",
+      "bank": "T-Bank",
+      "text": "Пополнение. Счет RUB. 20000 ₽.\u00a0Др. банк. Доступно 20309 ₽",
+      "gateway": {
+        "css": "credit",
+        "amount": 20000.0,
+        "balance": 20309.0,
+        "comment": "Пополнение (перевод с другого счёта)"
+      },
+      "crm": {
+        "direction": "credit",
+        "amount": 20000.0,
+        "balance": 20309.0,
+        "payer": null
+      }
+    },
+    {
+      "id": "tbank-withdrawal-card",
+      "bank": "T-Bank",
+      "text": "Снятие, карта *0000. 40000 RUB. Банкомат Т-Банка. Доступно 100 RUB",
+      "gateway": {
+        "css": "debit",
+        "amount": 40000.0,
+        "balance": 100.0,
+        "comment": "Снятие наличных, карта *0000"
+      },
+      "crm": {
+        "direction": "debit",
+        "amount": 40000.0,
+        "balance": 100.0,
+        "payer": null
+      }
+    },
+    {
+      "id": "tbank-withdrawal-card-account",
+      "bank": "T-Bank",
+      "text": "Снятие, счет карты *0000. 29000 ₽. Банкомат Т-Банка. Доступно 411 ₽",
+      "gateway": {
+        "css": "debit",
+        "amount": 29000.0,
+        "balance": 411.0,
+        "comment": "Снятие наличных, карта *0000"
+      },
+      "crm": {
+        "direction": "debit",
+        "amount": 29000.0,
+        "balance": 411.0,
+        "payer": null
+      }
+    },
+    {
+      "id": "tbank-advert",
+      "bank": "T-Bank",
+      "text": "Предодобрили вам кредитку с\u00a0лимитом до\u00a01\u00a0млн\u00a0р.: t.tb.ru/x",
+      "gateway": null,
+      "crm": null
+    }
+  ]
+}

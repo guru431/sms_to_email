@@ -20,19 +20,14 @@ if ($html -match '<tr class="') {
     throw "$HtmlPath уже содержит операции — повторный прогон удвоил бы историю"
 }
 
-# Take the functions from the working script instead of reimplementing them.
-$src   = Join-Path $PSScriptRoot 'sms.ps1'
-$text  = [System.IO.File]::ReadAllText($src, [System.Text.Encoding]::UTF8)
-$from  = $text.IndexOf('function Format-Bal')
-$to    = $text.IndexOf('function Write-ArchiveFile')
-if ($from -lt 0 -or $to -lt 0) { throw "в $src не найден блок HTML-функций" }
-# Update-HtmlArchive builds archive paths from $PSScriptRoot, and inside Invoke-Expression
-# that variable is empty. Point it at a scratch directory holding a copy of the archive.
+# Take the functions from the working script instead of reimplementing them: dot-sourced, it
+# only defines them (no config.json, no main loop), and -DataRoot points its archive paths
+# at a scratch directory holding a copy of the archive.
 $Script:ArchiveRoot = Join-Path ([IO.Path]::GetTempPath()) "tbank-backfill-$PID"
 $workHtml = Join-Path $Script:ArchiveRoot 'archive\tbank_archive.html'
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $workHtml) | Out-Null
 Copy-Item -LiteralPath $HtmlPath $workHtml -Force
-Invoke-Expression $text.Substring($from, $to - $from).Replace('$PSScriptRoot', '$Script:ArchiveRoot')
+. (Join-Path $PSScriptRoot 'sms.ps1') -DataRoot $Script:ArchiveRoot
 
 # By the sender field: "T-Bank" inside the text of another bank's SMS is not a T-Bank operation.
 $lines = Get-Content -LiteralPath $ArchiveTxt | Where-Object { $_ -match '^"[^"]*"\t"T-Bank"\t' }
@@ -48,7 +43,7 @@ foreach ($line in $lines) {
         Text      = $parts[2]
         Date      = $d
         Time      = $t
-    }
+    } | Out-Null
 }
 
 $html = [System.IO.File]::ReadAllText($workHtml, [System.Text.Encoding]::UTF8)
