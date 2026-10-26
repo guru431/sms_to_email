@@ -642,6 +642,12 @@ Describe 'Split-TelegramText' {
         $chunks | ForEach-Object { $_.Length | Should -BeLessOrEqual 10 }
         $chunks -join '|' | Should -BeExactly 'head|aaaaaaa|&amp;bbbbb|bbbbb'
     }
+
+    It 'одиночный high surrogate перед сущностью на границе не зацикливает нарезку' {
+        $hs = [string][char]0xD83D
+        $chunks = Split-TelegramText "$hs&amp;xyz" 5
+        $chunks -join '|' | Should -BeExactly "$hs|&amp;|xyz"
+    }
 }
 
 Describe 'Уведомления' {

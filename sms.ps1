@@ -1644,6 +1644,7 @@ function Split-TelegramText {
             $amp = $line.LastIndexOf('&', $cut - 1)
             if ($amp -gt 0 -and $line.IndexOf(';', $amp) -ge $cut) { $cut = $amp }
             if ([char]::IsHighSurrogate($line[$cut - 1])) { $cut-- }
+            if ($cut -lt 1) { $cut = 1 }   # a lone surrogate before the entity: an empty cut never ends
             $chunks.Add($line.Substring(0, $cut))
             $line = $line.Substring($cut)
         }

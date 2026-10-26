@@ -55,7 +55,7 @@ $html = [regex]::Replace($html, '(?m)^\s+(<tr class=")', '      $1')
 $stamp = (Get-Date -Format 'yyyy-MM-dd HH:mm')
 $html = $html -replace '(Операций: \d+ &nbsp;\|&nbsp; Неизвестных: \d+)(?!\s*&nbsp;\|&nbsp; Создано)',
                        "`$1`n    &nbsp;|&nbsp; Создано: $stamp"
-[System.IO.File]::WriteAllText($HtmlPath, $html, [System.Text.Encoding]::UTF8)
+Write-FileAtomic $HtmlPath $html ([System.Text.UTF8Encoding]::new($true))
 
 $rows = ([regex]::Matches($html, '<tr class="(\w+)">') | Group-Object { $_.Groups[1].Value } |
          ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
