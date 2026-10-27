@@ -532,19 +532,19 @@ function ConvertFrom-BankSms {
             # "Др. банк" and "Банкомат Т-Банка" name the channel, not the payer.
             # Amount and balance arrive both as "RUB" and as "₽" (wording changed in Mar 2026).
             $cur = '(?:RUB|₽)'
-            $num = '([\d  .,]+?)'
+            $num = '([\d\xA0 .,]+?)'
             if ($text -match "(?i)Пополнение\.\s*Сч[её]т\s+\S+\.\s*$num\s*$cur\..*?Доступно\s+$num\s*$cur\s*$") {
                 return @{
                     Css = 'credit'; Comment = 'Пополнение (перевод с другого счёта)'
-                    Amount = [double]($Matches[1] -replace '[  ]', '' -replace ',', '.')
-                    Bal    = [double]($Matches[2] -replace '[  ]', '' -replace ',', '.')
+                    Amount = [double]($Matches[1] -replace '[\xA0 ]', '' -replace ',', '.')
+                    Bal    = [double]($Matches[2] -replace '[\xA0 ]', '' -replace ',', '.')
                 }
             }
             if ($text -match "(?i)Снятие,\s*(?:сч[её]т\s+карты|карт[аы])\s*\*?(\d+)\.\s*$num\s*$cur\..*?Доступно\s+$num\s*$cur\s*$") {
                 return @{
                     Css = 'debit'; Comment = "Снятие наличных, карта *$($Matches[1])"
-                    Amount = [double]($Matches[2] -replace '[  ]', '' -replace ',', '.')
-                    Bal    = [double]($Matches[3] -replace '[  ]', '' -replace ',', '.')
+                    Amount = [double]($Matches[2] -replace '[\xA0 ]', '' -replace ',', '.')
+                    Bal    = [double]($Matches[3] -replace '[\xA0 ]', '' -replace ',', '.')
                 }
             }
             return $null
@@ -2291,12 +2291,18 @@ function Invoke-Diagnose {
     }
 
     if (Test-Path -LiteralPath $archivePath) {
-        $head = [byte[]]::new(2)
-        $fs = [System.IO.File]::OpenRead($archivePath); [void]$fs.Read($head, 0, 2); $fs.Dispose()
-        $enc = if ($head[0] -eq 0xFF -and $head[1] -eq 0xFE) { 'UTF-16 LE' } else { 'UTF-8' }
-        $last = @((Read-FileTail $archivePath 4096) -split "`r?`n" | Where-Object { $_ -match '^"(\d{4}\.\d{2}\.\d{2} [\d:]+)"' })
-        $lastAt = if ($last.Count -and $last[-1] -match '^"([^"]+)"') { $Matches[1] } else { '—' }
-        Write-Check 'OK' "_sms_archive.txt: $enc, last line $lastAt"
+        try {
+            # ReadWrite share: the running gateway may be appending a line right now.
+            $head = [byte[]]::new(2)
+            $fs = [System.IO.File]::Open($archivePath, 'Open', 'Read', 'ReadWrite')
+            try { [void]$fs.Read($head, 0, 2) } finally { $fs.Dispose() }
+            $enc = if ($head[0] -eq 0xFF -and $head[1] -eq 0xFE) { 'UTF-16 LE' } else { 'UTF-8' }
+            $last = @((Read-FileTail $archivePath 4096) -split "`r?`n" | Where-Object { $_ -match '^"(\d{4}\.\d{2}\.\d{2} [\d:]+)"' })
+            $lastAt = if ($last.Count -and $last[-1] -match '^"([^"]+)"') { $Matches[1] } else { '—' }
+            Write-Check 'OK' "_sms_archive.txt: $enc, last line $lastAt"
+        } catch {
+            Write-Check 'FAIL' "_sms_archive.txt : $_"
+        }
     } else {
         Write-Check 'WARN' '_sms_archive.txt not found'
     }

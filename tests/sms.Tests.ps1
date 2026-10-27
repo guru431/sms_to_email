@@ -1099,4 +1099,18 @@ Describe 'Обслуживание' {
         $script:diag | Should -Not -Match 'SECRET'
         $script:diag | Should -Match 'folder check is writable'
     }
+
+    It '-Diagnose: архив, открытый шлюзом на запись, читается; недоступный — FAIL, проверки идут дальше' {
+        Add-Content -LiteralPath $archivePath -Encoding UTF8 -Value "`"2026.10.05 11:36:00`"`t`"+79001234567`"`t`"код 1234`""
+        Mock Write-Host { $script:diag += "$Object`n" }
+        $script:diag = ''
+        $lock = [IO.File]::Open($archivePath, 'Append', 'Write', 'Read')   # шлюз дописывает строку
+        try { Invoke-Diagnose | Out-Null } finally { $lock.Dispose() }
+        $script:diag | Should -Match '\[OK  \] _sms_archive.txt: UTF-8, last line 2026.10.05 11:36:00'
+        $script:diag = ''
+        $lock = [IO.File]::Open($archivePath, 'Open', 'Read', 'None')
+        try { Invoke-Diagnose | Out-Null } finally { $lock.Dispose() }
+        $script:diag | Should -Match '\[FAIL\] _sms_archive.txt :'
+        $script:diag | Should -Match 'tbank_archive.html'
+    }
 }
