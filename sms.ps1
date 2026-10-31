@@ -761,13 +761,13 @@ function Format-ArchiveLine {
 }
 
 function Write-ArchiveFile {
-    # Appends the line to _sms_archive.txt; true once it is there. A line found among the last
-    # ones is not written again: a restart between the write and the outbox checkpoint repeats it.
+    # Appends the line to _sms_archive.txt; true once it is there. Check the whole archive:
+    # a batch written before the outbox checkpoint can exceed any fixed-size tail.
     param([hashtable]$message)
     $line = Format-ArchiveLine $message
     try {
         if (Test-Path -LiteralPath $archivePath -PathType Leaf) {
-            if ((Read-FileTail $archivePath) -split "`r?`n" -ccontains $line) { return $true }
+            if ((Read-TextFile $archivePath) -split "`r?`n" -ccontains $line) { return $true }
         }
         Add-Content -LiteralPath $archivePath -Value $line -Encoding UTF8 -ErrorAction Stop
         $Script:Health.LastArchiveAt = Get-Stamp

@@ -491,12 +491,29 @@ Describe 'Проход модема: SMS уходит с SIM только сох
         $Script:Outbox.Count | Should -Be 0
     }
 
-    It 'перезапуск между записью архива и сохранением очереди не дублирует строку' {
-        Invoke-ModemPass (New-ModemPort (New-CmglList @((New-TestPdu 'код 1234')))) | Out-Null
-        Write-ArchiveFile $Script:Outbox[0] | Should -BeTrue   # записано, а Archived в parts.json — нет
+    It 'перезапуск до сохранения очереди не дублирует пачку больше 64 КБ: <encoding>' -ForEach @(
+        @{ encoding = 'UTF8' }, @{ encoding = 'Unicode' }
+    ) {
+        param($encoding)
+        # Пачка длинных multipart-SMS целиком записана, но её чекпоинт не сохранился.
+        # Первые строки уже дальше 64 КБ от конца и после перезапуска остаются в Outbox.
+        [IO.File]::WriteAllText($archivePath, '', [Text.Encoding]::$encoding)
+        foreach ($i in 0..7) {
+            Add-OutboxMessage (New-Sms '+79001234567' ("$i " + ('я' * 5000)) "2026.10.05 11:36:0$i")
+        }
+        Save-Parts | Should -BeTrue
+        New-Item -ItemType Directory -Path "$pendingPath.tmp" | Out-Null
+        try { Invoke-Delivery $Clock.Now.AddSeconds(60) }
+        finally { Remove-Item -LiteralPath "$pendingPath.tmp" -Force }
+        (Get-ArchiveLines).Count | Should -Be 8
+        (Get-Item -LiteralPath $archivePath).Length | Should -BeGreaterThan 65536
+        $before = Read-TextFile $archivePath
         Restart-Gateway
+        $Script:Outbox.Count | Should -Be 8
         Invoke-Delivery $Clock.Now.AddSeconds(60)
-        (Get-ArchiveLines).Count | Should -Be 1
+        (Get-ArchiveLines).Count | Should -Be 8
+        (Read-TextFile $archivePath) | Should -BeExactly $before
+        $Script:Outbox.Count | Should -Be 0
     }
 
     It 'multipart: вторая часть после перезапуска — первая не потеряна' {
