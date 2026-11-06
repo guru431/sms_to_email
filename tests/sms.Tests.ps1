@@ -493,6 +493,16 @@ Describe 'Приоритет и срок уведомлений' {
         $script:SentTexts = [Collections.Generic.List[string]]::new()
         Mock Send-SmsEmail { param($messages) $script:SentTexts.Add($messages[0].Text); $true }
     }
+    It 'старый config без notification_rules и пустой список разрешают запуск' {
+        $legacy = '{"email":"recipient@example.com"}' | ConvertFrom-Json
+        { Assert-NotificationRules $legacy.notification_rules } | Should -Not -Throw
+        { Assert-NotificationRules @() } | Should -Not -Throw
+        { Assert-NotificationRules $config.notification_rules } | Should -Not -Throw
+    }
+    It 'невалидные правила диагностируются той же проверкой, которая защищает запуск' {
+        { Assert-NotificationRules @(@{sender='Alfa-Bank'; text_pattern='['; ttl_seconds=120; priority=10}) } | Should -Throw
+        { Assert-NotificationRules @(@{sender='Alfa-Bank'; text_pattern='code'; ttl_seconds=0; priority=10}) } | Should -Throw
+    }
     It 'готовый новый код обгоняет старый дайджест, денежное сообщение не истекает' {
         $money = New-Sms 'Alfa-Bank' 'Postupilo 10.00 schet *0001. Ostatok 110.00' '2026.10.05 11:00:00'
         $code = New-Sms 'Alfa-Bank' 'Kod dlya vhoda: 1234' '2026.10.05 12:00:00'

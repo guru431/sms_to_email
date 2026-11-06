@@ -1450,6 +1450,18 @@ function Test-TelegramConfigured {
     return $tg_token -and $tg_token -ne "YOUR_BOT_TOKEN" -and $tg_chat_id -and $tg_chat_id -ne "YOUR_CHAT_ID"
 }
 
+function Assert-NotificationRules {
+    param($rules)
+    foreach ($rule in @($rules)) {
+        # Older live configs have no notification_rules property; that means no rules.
+        if ($null -eq $rule) { continue }
+        if (-not $rule.sender -or -not $rule.text_pattern -or [int]$rule.ttl_seconds -le 0 -or [int]$rule.priority -lt 0) {
+            throw 'invalid notification_rules entry'
+        }
+        [void][regex]::new([string]$rule.text_pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase, [TimeSpan]::FromMilliseconds(100))
+    }
+}
+
 function Get-NotificationPolicy {
     param([hashtable]$message)
     # Even an overly broad code rule must not expire money, unknown money formats or fragments.
@@ -2351,6 +2363,10 @@ function Invoke-Diagnose {
                 if ($c.$f) { Write-Check 'OK' "config $f = $($c.$f)" } else { Write-Check 'FAIL' "config $f is not set" }
             }
             if ($c.pass) { Write-Check 'OK' 'config pass is set' } else { Write-Check 'FAIL' 'config pass is not set' }
+            try {
+                Assert-NotificationRules $c.notification_rules
+                Write-Check 'OK' 'config notification_rules are valid (absent means disabled)'
+            } catch { Write-Check 'FAIL' "config notification_rules: $_" }
             $tgOk = $c.telegram_bot_token -and $c.telegram_bot_token -ne 'YOUR_BOT_TOKEN' -and $c.telegram_chat_id -and $c.telegram_chat_id -ne 'YOUR_CHAT_ID'
             if ($tgOk) { Write-Check 'OK' 'config Telegram token and chat are set' } else { Write-Check 'WARN' 'config Telegram is not set: notifications by email only' }
         } catch {
@@ -2936,10 +2952,7 @@ if ($RebuildHtml) { exit (Invoke-RebuildHtml $RebuildHtml $FromArchive $Apply) }
 try { $gatewayLock = Enter-DataLock } catch { Write-Host 'Data directory is locked by another gateway or maintenance process.'; exit 2 }
 try {
 $Script:Version = Get-ScriptVersion $PSCommandPath
-foreach ($rule in @($config.notification_rules)) {
-    if (-not $rule.sender -or -not $rule.text_pattern -or [int]$rule.ttl_seconds -le 0 -or [int]$rule.priority -lt 0) { throw 'invalid notification_rules entry' }
-    [void][regex]::new([string]$rule.text_pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase, [TimeSpan]::FromMilliseconds(100))
-}
+Assert-NotificationRules $config.notification_rules
 [void](Load-Parts)
 Update-ArchiveUiAll
 Write-Host "=== PDU SMS PROCESSOR STARTED (version $($Script:Version)) ==="
