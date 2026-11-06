@@ -4,6 +4,11 @@
 param(
     [switch]$Diagnose,                  # check config, folders, state, archives and version
     [switch]$Replay,                    # re-parse raw PDUs and compare them with the archive
+    [switch]$Audit,                     # read-only pipeline evidence and selective repair plan
+    [string]$Explain = '',              # a PDU hash, or archive:<1-based record number>
+    [string[]]$PduKey = @(),            # audit: select messages containing these PDU hashes
+    [string]$Until = '',                # audit: last day inclusive (yyyy.MM.dd)
+    [string]$CandidateRule = '',        # explain: local JSON candidate, never installs a rule
     [ValidateSet('journal', 'log')]
     [string]$From = 'journal',          # replay source: log\_pdu_journal.txt or log\_sms_log.txt
     [string]$Since = '',                # replay: messages from this day on (yyyy.MM.dd)
@@ -13,7 +18,7 @@ param(
     [string]$DataRoot = $PSScriptRoot   # folder with archive\, check\, log\ and config.json
 )
 $dotSourced = $MyInvocation.InvocationName -eq '.'
-$maintenance = $Diagnose -or $Replay -or [bool]$RebuildHtml
+$maintenance = $Diagnose -or $Replay -or $Audit -or [bool]$Explain -or [bool]$RebuildHtml
 
 # Load configuration from config.json
 $configPath = Join-Path $DataRoot "config.json"
@@ -117,6 +122,7 @@ $Script:ModemPortInstance = $null
 $Script:PowerPolicyDone = @{}
 $Script:PowerPolicyRetryAt = $null
 $Script:Version = 'unknown'
+$Script:StateLoadBlocked = $false
 
 # ── Small helpers ────────────────────────────────────────────────────────────
 
@@ -309,15 +315,16 @@ function New-UnknownRow {
 
 function New-HtmlRow {
     # $commentHtml is page markup already: SMS text passes ConvertTo-HtmlText first.
-    param([string]$css, [string]$dt, $bal, [double]$inc, [double]$exp, [string]$commentHtml)
+    param([string]$css, [string]$dt, $bal, [double]$inc, [double]$exp, [string]$commentHtml, [string]$eventId = '')
     $iStr = if ($inc -gt 0) { Format-Bal $inc } else { '' }
     $eStr = if ($exp -gt 0) { Format-Bal $exp } else { '' }
-    return "<tr class=`"$css`"><td>$dt</td><td class=`"num income`">$iStr</td><td class=`"num expense`">$eStr</td><td class=`"num`">$(Format-Bal $bal)</td><td>$commentHtml</td></tr>"
+    $tag = if ($eventId -match '^[a-zA-Z0-9_-]+$') { "<!-- sms-event:$eventId -->" } else { '' }
+    return "$tag<tr class=`"$css`"><td>$dt</td><td class=`"num income`">$iStr</td><td class=`"num expense`">$eStr</td><td class=`"num`">$(Format-Bal $bal)</td><td>$commentHtml</td></tr>"
 }
 
 # One table row of a statement page. The comment cell may not contain another row: a broken
 # row must not swallow the next one.
-$Script:RowRegex = [regex]::new('(?s)<tr class="([^"]*)">\s*<td>([^<]*)</td>\s*<td class="num income">([^<]*)</td>\s*<td class="num expense">([^<]*)</td>\s*<td class="num">([^<]*)</td>\s*<td>((?:(?!</td>|<tr).)*)</td>\s*</tr>')
+$Script:RowRegex = [regex]::new('(?s)(?:<!-- sms-event:(?<EventId>[a-zA-Z0-9_-]+) -->\s*)?<tr class="([^"]*)">\s*<td>([^<]*)</td>\s*<td class="num income">([^<]*)</td>\s*<td class="num expense">([^<]*)</td>\s*<td class="num">([^<]*)</td>\s*<td>((?:(?!</td>|<tr).)*)</td>\s*</tr>')
 
 function ConvertFrom-CellNumber {
     param([string]$text)
@@ -335,7 +342,7 @@ function ConvertTo-HtmlRow {
         Inc = ConvertFrom-CellNumber $match.Groups[3].Value
         Exp = ConvertFrom-CellNumber $match.Groups[4].Value
         Bal = ConvertFrom-CellNumber $match.Groups[5].Value
-        Comment = $match.Groups[6].Value; Raw = $match.Value
+        Comment = $match.Groups[6].Value; Raw = $match.Value; EventId = $match.Groups['EventId'].Value
     }
 }
 
@@ -358,6 +365,7 @@ function Test-SameEntry {
     # a row with a reported balance can tell: the same balance after the same operation in
     # the same second. Two equal IP operations in one second (two 45.00 fees) are two.
     param([hashtable]$a, [hashtable]$b, [bool]$computed)
+    if ($a.EventId -and $b.EventId) { return $a.EventId -ceq $b.EventId }
     if ((Get-RowKind $a $computed) -ne 'anchor' -or $a.Css -ne $b.Css -or $a.Dt -ne $b.Dt -or $a.Comment -cne $b.Comment) { return $false }
     if ([Math]::Abs([double]$a.Inc - [double]$b.Inc) -gt 0.005) { return $false }
     if ([Math]::Abs([double]$a.Exp - [double]$b.Exp) -gt 0.005) { return $false }
@@ -387,13 +395,13 @@ function Resolve-HtmlSegment {
                 $out.Add((New-UnknownRow $it.Dt ([Math]::Round($pre - $running, 2)) $pre))
                 $unknown++
             }
-            if ($it.Raw) { $out.Add($it.Raw) } else { $out.Add((New-HtmlRow $it.Css $it.Dt $it.Bal $inc $exp $it.Comment)) }
+            if ($it.Raw) { $out.Add($it.Raw) } else { $out.Add((New-HtmlRow $it.Css $it.Dt $it.Bal $inc $exp $it.Comment $it.EventId)) }
             $running = $it.Bal
         } elseif ($kind -eq 'computed') {
             $bal = if ($null -eq $running) { $null } else { [Math]::Round($running + $inc - $exp, 2) }
             $same = ($null -eq $bal -and $null -eq $it.Bal) -or
                     ($null -ne $bal -and $null -ne $it.Bal -and [Math]::Abs($bal - $it.Bal) -lt 0.005)
-            if ($it.Raw -and $same) { $out.Add($it.Raw) } else { $out.Add((New-HtmlRow $it.Css $it.Dt $bal $inc $exp $it.Comment)) }
+            if ($it.Raw -and $same) { $out.Add($it.Raw) } else { $out.Add((New-HtmlRow $it.Css $it.Dt $bal $inc $exp $it.Comment $it.EventId)) }
             $running = $bal
         } else {
             $out.Add($it.Raw)
@@ -432,6 +440,9 @@ function Add-HtmlEntry {
     param([string]$html, [hashtable]$entry, [bool]$computed)
     $body = Get-TableBody $html
     $ms = $Script:RowRegex.Matches($body.Text)
+    if ($entry.EventId -and @($ms | Where-Object { $_.Groups['EventId'].Value -ceq $entry.EventId }).Count) {
+        return @{ Html = $html; Result = 'duplicate' }
+    }
     $n = $ms.Count
     $p = $n
     while ($p -gt 0 -and [string]::CompareOrdinal($ms[$p - 1].Groups[2].Value.Trim(), $entry.Dt) -gt 0) { $p-- }
@@ -577,7 +588,7 @@ function Update-HtmlArchive {
     # One SMS into its bank's HTML statement. Returns how it was classified: operation,
     # snapshot, duplicate, non-financial, unknown-format, suspicious; '' when the sender has no
     # statement or the message is incomplete. Throws when the page is missing or broken.
-    param([hashtable]$message)
+    param([hashtable]$message, [switch]$Reconcile)
     $bank = $Script:BankArchives[[string]$message.PhoneName]
     if (-not $bank -or $message.IsIncomplete) { return '' }
     $parsed = ConvertFrom-BankSms $message.PhoneName $message.Text
@@ -590,7 +601,12 @@ function Update-HtmlArchive {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "statement page $($bank.File) not found" }
     $html = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
     $entry = New-HtmlEntry $parsed "$($message.Date) $($message.Time)" $bank.Computed
-    $result = Add-HtmlEntry $html $entry $bank.Computed
+    $entry.EventId = if ($message.EventId) { $message.EventId } else { $message.Id }
+    if ($Reconcile) {
+        $repair = Repair-HtmlTable $html $bank.Computed @($entry)
+        if ($repair.Stats.Ambiguous) { throw 'ambiguous HTML operation: manual reconciliation required' }
+        $result = @{ Html = $repair.Html; Result = $(if ($repair.Stats.Added -or $repair.Stats.Corrected) { 'added' } else { 'duplicate' }) }
+    } else { $result = Add-HtmlEntry $html $entry $bank.Computed }
     if ($result.Result -eq 'duplicate') { return 'duplicate' }
     Write-FileAtomic $path (Set-ArchiveUi $result.Html $bank.Computed) ([System.Text.UTF8Encoding]::new($true)) "$path.bak"
     if ($parsed.Css -eq 'snapshot') { return 'snapshot' }
@@ -767,9 +783,25 @@ function Write-ArchiveFile {
     $line = Format-ArchiveLine $message
     try {
         if (Test-Path -LiteralPath $archivePath -PathType Leaf) {
-            if ((Read-TextFile $archivePath) -split "`r?`n" -ccontains $line) { return $true }
+            $text = Read-TextFile $archivePath
+            if ($text -split "`r?`n" -ccontains $line) { return $true }
+            if ($text -and -not $text.EndsWith("`n")) {
+                $reader = [IO.StreamReader]::new($archivePath, [Text.Encoding]::UTF8, $true)
+                try { [void]$reader.ReadToEnd(); $encoding = $reader.CurrentEncoding } finally { $reader.Dispose() }
+                $at = $text.LastIndexOf("`n") + 1
+                $tail = $text.Substring($at).TrimEnd("`r")
+                if ($tail -match '^"\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}:\d{2}"\t"[^"]*"\t".*"$') {
+                    $text += "`r`n"
+                } else {
+                    # Keep the original bytes, including any cut multibyte character.
+                    Copy-Item -LiteralPath $archivePath -Destination "$archivePath.tail-$(Get-Date -Format 'yyyyMMdd-HHmmss')-$(New-ShortId)" -ErrorAction Stop
+                    $text = $text.Substring(0, $at)
+                }
+                Write-FileAtomic $archivePath $text $encoding
+            }
         }
         Add-Content -LiteralPath $archivePath -Value $line -Encoding UTF8 -ErrorAction Stop
+        if ((Read-TextFile $archivePath) -split "`r?`n" -cnotcontains $line) { throw 'appended SMS is not a complete archive record' }
         $Script:Health.LastArchiveAt = Get-Stamp
         $Script:Health.ArchiveError = ''
         return $true
@@ -973,14 +1005,11 @@ function Parse-PDU-Message {
             DateTime = $null
         }
 
-        # Setting the DateTime from fallback to the current date in case of an error
         try {
             $message.DateTime = [datetime]::ParseExact("$date $time", "yyyy.MM.dd HH:mm:ss", $null)
         } catch {
-            Write-Host "Invalid timestamp in PDU, using current time: $_"
-            $message.DateTime = Get-Date
-            $message.Date = (Get-Date).ToString("yyyy.MM.dd")
-            $message.Time = (Get-Date).ToString("HH:mm:ss")
+            $Script:LastParseError = "invalid SCTS: $date $time"
+            return $null
         }
 
         $message.IsMultipart = $null -ne $multipartInfo
@@ -1040,6 +1069,7 @@ function Decode-7BitGSM {
 
 function Get-PduKey {
     param([string]$pdu)
+    $pdu = $pdu.ToUpperInvariant()
     $sha = [System.Security.Cryptography.SHA1]::Create()
     try {
         return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($pdu))) -replace '-', ''
@@ -1146,6 +1176,8 @@ function New-GroupMessage {
         IsMerged = $true; OriginalIndices = @($g.OriginalIndices); IsIncomplete = $flagged
         IsRestored = [bool]$g.Restoring -and -not $flagged
         ReceivedCount = $count; TotalParts = $g.TotalParts; Note = $note
+        EventId = $(if ($g.PduKeys) { Get-PduKey (($g.PduKeys.Keys | Sort-Object) -join '|') } else { '' })
+        PduKeys = @($g.PduKeys.Keys)
     }
 }
 
@@ -1162,6 +1194,7 @@ function Process-MultipartMessage {
         $late = Find-MultipartGroup $Script:FlushedGroups $message
         if ($late.Duplicate) { return $null }
         if ($late.Id) {
+            $found = $late
             $id = $late.Id
             $group = $Script:FlushedGroups[$id]
             $Script:FlushedGroups.Remove($id)
@@ -1188,6 +1221,8 @@ function Process-MultipartMessage {
     }
 
     $pending = $Script:PendingMessages[$id]
+    if ($pending.PduKeys -isnot [hashtable]) { $pending.PduKeys = @{} }
+    if ($message.Raw) { $pending.PduKeys[(Get-PduKey $message.Raw)] = $true }
     $pending.ReceivedParts[$partKey] = $message.Text
     $pending.OriginalIndices = @($pending.OriginalIndices) + $message.Index
     $pending.LastUpdated = Get-Stamp
@@ -1213,6 +1248,8 @@ function Process-SingleMessage {
         IsIncomplete = $false
         IsRestored = $false
         Note = ''
+        EventId = $(if ($message.Raw) { Get-PduKey $message.Raw } else { '' })
+        PduKeys = @($(if ($message.Raw) { Get-PduKey $message.Raw }))
     }
 }
 
@@ -1253,7 +1290,7 @@ function Cleanup-ProcessedPdus {
         $at = ConvertFrom-Stamp $Script:FlushedGroups[$id].FlushedAt
         if (-not $at -or ($currentTime - $at).TotalHours -gt $Script:FlushedGroupHours) { $Script:FlushedGroups.Remove($id) }
     }
-    while ($Script:FailedNotifications.Count -gt 50) { $Script:FailedNotifications.RemoveAt(0) }
+    # Undelivered jobs have no age/count expiry: retry-notify must retain every channel.
 }
 
 # ── State (check\parts.json) ─────────────────────────────────────────────────
@@ -1326,6 +1363,7 @@ function Save-Parts {
     # outbox) plus the hashes of the PDUs taken. Written aside, flushed and swapped in one step
     # (Write-FileAtomic); the previous version stays as parts.json.bak. True only when the
     # new state is on disk: the main loop deletes SMS from the SIM on that alone.
+    if ($Script:StateLoadBlocked) { return $false }
     try {
         Write-FileAtomic $pendingPath (Export-State) ([System.Text.UTF8Encoding]::new($true)) "$pendingPath.bak"
         $Script:Health.StateError = ''
@@ -1341,23 +1379,28 @@ function Save-Parts {
 
 function Load-Parts {
     # The state from parts.json, or from its previous version when the file does not read.
-    # Neither reads: the file is kept aside before the next save replaces it, so that the
-    # SMS in it can still be taken out by hand.
+    # Neither reads: preserve both sources and block intake/saves until state is recovered.
+    $hadState = $false
     foreach ($path in $pendingPath, "$pendingPath.bak") {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        $hadState = $true
         try {
             Import-State ([System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8))
-            if ($path -ne $pendingPath) { Write-LogFile "[$(Get-Date -Format 'u')] STATE LOADED FROM BACKUP $path" }
+            $Script:StateLoadBlocked = $false
+            if ($path -ne $pendingPath) {
+                $Script:Marks.StateRecovery = 'восстановлена предыдущая версия parts.json; требуется сверка с PDU-журналом'
+                Write-LogFile "[$(Get-Date -Format 'u')] STATE LOADED FROM BACKUP $path"
+            }
             return $true
         } catch {
             Write-Host "Error loading $path : $_"
             Write-LogFile "[$(Get-Date -Format 'u')] STATE LOAD FAILED ($path): $_"
+            Copy-Item -LiteralPath $path -Destination "$path.unreadable-$(Get-Date -Format 'yyyyMMdd-HHmmss')-$(New-ShortId)" -ErrorAction Stop
         }
     }
-    if (Test-Path -LiteralPath $pendingPath -PathType Leaf) {
-        $aside = "$pendingPath.unreadable-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
-        Copy-Item -LiteralPath $pendingPath -Destination $aside -ErrorAction SilentlyContinue
-        Write-LogFile "[$(Get-Date -Format 'u')] STATE NOT LOADED: starting empty, the unreadable file kept as $aside"
+    if ($hadState) {
+        $Script:StateLoadBlocked = $true
+        $Script:Marks.StateRecovery = 'состояние не восстановлено: parts.json и резервная версия не читаются; приём и сохранение остановлены'
     }
     return $false
 }
@@ -1407,6 +1450,22 @@ function Test-TelegramConfigured {
     return $tg_token -and $tg_token -ne "YOUR_BOT_TOKEN" -and $tg_chat_id -and $tg_chat_id -ne "YOUR_CHAT_ID"
 }
 
+function Get-NotificationPolicy {
+    param([hashtable]$message)
+    # Even an overly broad code rule must not expire money, unknown money formats or fragments.
+    if ($message.IsIncomplete -or $message.Text -match 'INCOMPLETE|\[MISSING PART' -or (Test-FinancialText $message.Text)) { return $null }
+    if ($Script:BankArchives.Contains([string]$message.PhoneName) -and (ConvertFrom-BankSms $message.PhoneName $message.Text)) { return $null }
+    foreach ($rule in @($config.notification_rules)) {
+        if (-not $rule -or $rule.sender -ne $message.PhoneName) { continue }
+        $rx = [regex]::new([string]$rule.text_pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase, [TimeSpan]::FromMilliseconds(100))
+        if ($rx.IsMatch($message.Text)) {
+            if ([int]$rule.ttl_seconds -le 0) { throw 'notification rule ttl_seconds must be positive' }
+            return @{ Priority=[int]$rule.priority; TtlSeconds=[int]$rule.ttl_seconds }
+        }
+    }
+    return $null
+}
+
 function New-NotificationJob {
     # One email and one Telegram message (in chunks) for the messages of a sender, fixed when
     # the job is made: a retry sends the same text, and only what did not go through.
@@ -1415,10 +1474,20 @@ function New-NotificationJob {
     $tg = Test-TelegramConfigured
     $chunks = @()
     if ($tg) { $chunks = @(foreach ($c in (Split-TelegramText (Format-TelegramText $items))) { @{ Text = $c; Sent = $false } }) }
+    $policy = if ($messages.Count -eq 1) { Get-NotificationPolicy $messages[0] } else { $null }
+    $expires = ''
+    if ($policy) {
+        $received = ConvertFrom-Stamp $messages[0].Created
+        if (-not $received) { $received = Get-Date }
+        $scts = Get-MessageTime $messages[0]
+        if ($scts -and $scts -lt $received) { $received = $scts }
+        $expires = Get-Stamp ($received.AddSeconds($policy.TtlSeconds))
+    }
     return @{
         Id = New-ShortId; Sender = $sender; Created = Get-Stamp; Messages = $items
-        Email = @{ State = $(if ($email -and $mail_srv) { 'pending' } else { 'off' }); Attempts = 0; NextAt = ''; LastError = '' }
-        Telegram = @{ State = $(if ($tg) { 'pending' } else { 'off' }); Attempts = 0; NextAt = ''; LastError = ''; Chunks = $chunks }
+        Priority = $(if ($policy) { $policy.Priority } else { 0 })
+        Email = @{ State = $(if ($email -and $mail_srv) { 'pending' } else { 'off' }); Attempts = 0; NextAt = ''; LastError = ''; ExpiresAt=$expires }
+        Telegram = @{ State = $(if ($tg) { 'pending' } else { 'off' }); Attempts = 0; NextAt = ''; LastError = ''; Chunks = $chunks; ExpiresAt=$expires }
     }
 }
 
@@ -1454,30 +1523,34 @@ function Send-Notifications {
     # changed. Finished jobs leave the queue; failed ones go to FailedNotifications.
     param([datetime]$deadline)
     $changed = $false
-    foreach ($job in @($Script:Notifications)) {
+    foreach ($job in @($Script:Notifications | Sort-Object @{Expression={ [int]$_.Priority }; Descending=$true}, Created)) {
         if ((Get-Date) -ge $deadline) { break }
         $e = $job.Email
+        if ($e.State -eq 'pending' -and $e.ExpiresAt -and (Test-Due $e.ExpiresAt)) { $e.State = 'expired'; $changed = $true }
         if ($e.State -eq 'pending' -and (Test-Due $e.NextAt)) {
             $changed = $true
             if (Send-SmsEmail -messages $job.Messages) { $e.State = 'sent'; $Script:Health.LastNotifyAt = Get-Stamp }
             else { Set-RetryState $e $Script:LastSendError "email for $($job.Sender)" }
         }
         $t = $job.Telegram
+        if ($t.State -eq 'pending' -and $t.ExpiresAt -and (Test-Due $t.ExpiresAt)) { $t.State = 'expired'; $changed = $true }
         if ($t.State -eq 'pending' -and (Test-Due $t.NextAt) -and (Get-Date) -lt $deadline) {
             $changed = $true
             $err = $null
             foreach ($c in $t.Chunks) {
                 if ($c.Sent) { continue }
+                if ($t.ExpiresAt -and (Test-Due $t.ExpiresAt)) { $t.State = 'expired'; break }
                 if ((Get-Date) -ge $deadline) { break }
                 # In order: a later chunk does not go before an earlier one that failed.
                 if (Send-TelegramChunk $c.Text) { $c.Sent = $true } else { $err = $Script:LastSendError; break }
             }
-            if (@($t.Chunks | Where-Object { -not $_.Sent }).Count -eq 0) { $t.State = 'sent'; $Script:Health.LastNotifyAt = Get-Stamp }
+            if ($t.State -eq 'expired') { $t.ExpiredAt = Get-Stamp }
+            elseif (@($t.Chunks | Where-Object { -not $_.Sent }).Count -eq 0) { $t.State = 'sent'; $Script:Health.LastNotifyAt = Get-Stamp }
             elseif ($err) { Set-RetryState $t $err "Telegram for $($job.Sender)" }
         }
         if ($e.State -ne 'pending' -and $t.State -ne 'pending') {
             [void]$Script:Notifications.Remove($job)
-            if ($e.State -eq 'failed' -or $t.State -in 'failed', 'partial') {
+            if ($e.State -in 'failed', 'expired' -or $t.State -in 'failed', 'partial', 'expired') {
                 $job.FailedAt = Get-Stamp
                 [void]$Script:FailedNotifications.Add($job)
             }
@@ -1488,7 +1561,7 @@ function Send-Notifications {
 
 function Invoke-Delivery {
     # Works the outbox in SMS time order. Text archive first (on a failure the rest waits, so
-    # the archive keeps its order); the bank HTML statement, retried up to MaxHtmlAttempts;
+    # this batch keeps its order); the bank HTML statement, retried up to MaxHtmlAttempts;
     # a notification job per sender after the first HTML attempt (its note says when the
     # format was not recognised). Notifications do not wait for the archive: a code by SMS
     # is needed now. The SMS leaves the outbox when all three are done.
@@ -1527,14 +1600,16 @@ function Invoke-Delivery {
             }
         }
         if (-not $m.Queued) {
+            $policy = Get-NotificationPolicy $m
+            $bucket = if ($policy) { "$($m.PhoneName)|$($m.Id)" } else { $m.PhoneName }
             $m.Queued = $true
             $changed = $true
-            if (-not $queued.Contains($m.PhoneName)) { $queued[$m.PhoneName] = [System.Collections.ArrayList]@() }
-            [void]$queued[$m.PhoneName].Add($m)
+            if (-not $queued.Contains($bucket)) { $queued[$bucket] = [System.Collections.ArrayList]@() }
+            [void]$queued[$bucket].Add($m)
         }
     }
     foreach ($sender in $queued.Keys) {
-        $job = New-NotificationJob $sender @($queued[$sender])
+        $job = New-NotificationJob $queued[$sender][0].PhoneName @($queued[$sender])
         if ($job.Email.State -eq 'pending' -or $job.Telegram.State -eq 'pending') { [void]$Script:Notifications.Add($job) }
     }
     foreach ($m in @($Script:Outbox)) {
@@ -1548,18 +1623,18 @@ function Invoke-RetryRequest {
     # check\retry-notify (an empty file made by hand) queues the failed notifications again:
     # only the channels and Telegram chunks that did not get through.
     if (-not (Test-Path -LiteralPath $retryFlagPath)) { return }
+    $snapshot = Export-State
     $n = 0
     foreach ($job in @($Script:FailedNotifications)) {
+        $retry = $false
         foreach ($ch in $job.Email, $job.Telegram) {
-            if ($ch.State -in 'failed', 'partial') { $ch.State = 'pending'; $ch.Attempts = 0; $ch.NextAt = '' }
+            if ($ch.State -in 'failed', 'partial') { $ch.State = 'pending'; $ch.Attempts = 0; $ch.NextAt = ''; $retry = $true }
         }
-        [void]$Script:Notifications.Add($job)
-        $n++
+        if ($retry) { [void]$Script:Notifications.Add($job); [void]$Script:FailedNotifications.Remove($job); $n++ }
     }
-    $Script:FailedNotifications.Clear()
+    if (-not (Save-Parts)) { Import-State $snapshot; return }
     Remove-Item -LiteralPath $retryFlagPath -Force -ErrorAction SilentlyContinue
     Write-LogFile "[$(Get-Date -Format 'u')] NOTIFY RETRY requested: $n job(s) queued again"
-    [void](Save-Parts)
 }
 
 function Get-MailFrom {
@@ -1731,9 +1806,14 @@ function Invoke-ModemPass {
     # Archive, HTML and notifications follow from the outbox (Invoke-Delivery). Returns the
     # AT+CMGL reply class (Get-ListReplyClass) for the modem health.
     param($port)
+    if ($Script:StateLoadBlocked) { return 'state-blocked' }
     foreach ($cmd in 'AT', 'AT^CURC=0', 'AT+CPMS="ME","ME","ME"', 'AT+CMGF=0', 'AT+CSDH=1') {
         $port.Write("$cmd`r")
         $reply = Read-AtReply $port 2000
+        if ($cmd -in 'AT', 'AT+CPMS="ME","ME","ME"', 'AT+CMGF=0' -and (Get-ListReplyClass $reply) -ne 'ok') {
+            Write-LogThrottled 'init' "MODEM INIT FAILED: $cmd ($((Get-ListReplyClass $reply)))"
+            return 'error'
+        }
         if ($cmd -like 'AT+CPMS*' -and $reply -match '\+CPMS:\s*(\d+),(\d+)') {
             $Script:Health.MemUsed = [int]$Matches[1]
             $Script:Health.MemTotal = [int]$Matches[2]
@@ -1743,9 +1823,12 @@ function Invoke-ModemPass {
     $response = Read-AtReply $port 10000
     $class = Get-ListReplyClass $response
     if ($class -ne 'ok') { return $class }
-    Update-CheckFile
-
     $entries = Split-CmglReply $response
+    if ([regex]::Matches($response, '(?m)^\+CMGL:').Count -ne $entries.Count) {
+        Write-LogThrottled 'cmgl-format' 'MODEM LIST FORMAT INVALID: expected PDU-mode +CMGL entries'
+        return 'error'
+    }
+    Update-CheckFile
     $snapshot = Export-State
     $toDelete = [System.Collections.Generic.List[int]]::new()
     $taken = [System.Collections.Generic.List[string]]::new()
@@ -1764,7 +1847,7 @@ function Invoke-ModemPass {
         $index = $e.Index
         $pduKey = Get-PduKey $e.Pdu
         $seen[$pduKey] = $true
-        if ($Script:ProcessedPdus.ContainsKey($pduKey)) {
+        if ($Script:ProcessedPdus.ContainsKey($pduKey) -or $taken.Contains($pduKey)) {
             Write-Host "Index $index was taken before and its deletion failed: deleting again"
             $toDelete.Add($index)
             continue
@@ -2058,6 +2141,7 @@ function Get-Problems {
     param([datetime]$now = (Get-Date))
     $p = [System.Collections.Generic.List[string]]::new()
     $h = $Script:Health
+    if ($Script:Marks.StateRecovery) { $p.Add($Script:Marks.StateRecovery) }
     $unarchived = @($Script:Outbox | Where-Object { -not $_.Archived } | ForEach-Object { Get-AgeMinutes $_.Created $now } | Sort-Object -Descending)
     if ($unarchived.Count -and $unarchived[0] -ge 5) { $p.Add("архив SMS не пишется $($unarchived[0]) мин ($($unarchived.Count) SMS ждут): $($h.ArchiveError)") }
     if ($h.StateError) { $p.Add("parts.json не сохраняется с $($h.StateErrorAt), SMS остаются на SIM: $($h.StateError)") }
@@ -2067,8 +2151,8 @@ function Get-Problems {
     if ($null -ne $gaveUp -and $gaveUp -lt 1440) { $p.Add("HTML-выписка $($Script:Marks.HtmlGaveUpBank) не обновлена в $($Script:Marks.HtmlGaveUpAt), операция только в _sms_archive.txt") }
     $queuedAges = @($Script:Notifications | ForEach-Object { Get-AgeMinutes $_.Created $now } | Sort-Object -Descending)
     if ($queuedAges.Count -and $queuedAges[0] -ge 30) { $p.Add("уведомления задерживаются $($queuedAges[0]) мин: $($h.NotifyError)") }
-    $failed = @($Script:FailedNotifications | Where-Object { $a = Get-AgeMinutes $_.FailedAt $now; $null -ne $a -and $a -lt 1440 })
-    if ($failed.Count) { $p.Add("уведомления не доставлены за сутки: $($failed.Count) (повторить — пустой файл check\retry-notify)") }
+    $failed = @($Script:FailedNotifications | Where-Object { $_.Email.State -in 'failed', 'partial' -or $_.Telegram.State -in 'failed', 'partial' })
+    if ($failed.Count) { $p.Add("уведомления не доставлены: $($failed.Count) (повторить — пустой файл check\retry-notify)") }
     $q = Get-AgeMinutes $Script:Marks.LastQuarantineAt $now
     if ($null -ne $q -and $q -lt 1440) { $p.Add("SMS не разобралась и снята с SIM в $($Script:Marks.LastQuarantineAt), сырой PDU — log\_pdu_journal.txt (sms.ps1 -Replay)") }
     foreach ($bank in @($Script:BankStats.Keys | Sort-Object)) {
@@ -2108,7 +2192,8 @@ function Get-StatusData {
         Pending = [ordered]@{ Count = $Script:PendingMessages.Count; OldestMinutes = (& $oldest $Script:PendingMessages.Values 'Timestamp') }
         Outbox = [ordered]@{ Count = $Script:Outbox.Count; OldestMinutes = (& $oldest $Script:Outbox 'Created') }
         Notifications = [ordered]@{ Queued = $Script:Notifications.Count; OldestMinutes = (& $oldest $Script:Notifications 'Created')
-                                    Failed = $Script:FailedNotifications.Count; LastSentAt = $h.LastNotifyAt
+                                    Failed = @($Script:FailedNotifications | Where-Object { $_.Email.State -in 'failed','partial' -or $_.Telegram.State -in 'failed','partial' }).Count
+                                    Expired = @($Script:FailedNotifications | Where-Object { $_.Email.State -eq 'expired' -or $_.Telegram.State -eq 'expired' }).Count; LastSentAt = $h.LastNotifyAt
                                     Error = $h.NotifyError; ErrorAt = $h.NotifyErrorAt }
         ParseFailures = $Script:ParseFailures.Count
         LastQuarantineAt = $Script:Marks.LastQuarantineAt
@@ -2141,6 +2226,7 @@ function Format-StatusHtml {
         @('Ждут архива или выписки', "$($s.Outbox.Count), старейшее $(& $ago $s.Outbox.OldestMinutes)"),
         @('Уведомления в очереди', "$($s.Notifications.Queued), старейшее $(& $ago $s.Notifications.OldestMinutes)"),
         @('Уведомления не доставлены', $s.Notifications.Failed),
+        @('Истёк срок срочных уведомлений', $s.Notifications.Expired),
         @('Последнее уведомление', $s.Notifications.LastSentAt),
         @('Ошибка уведомлений', $(if ($s.Notifications.Error) { "$($s.Notifications.ErrorAt): $($s.Notifications.Error)" })),
         @('SMS с ошибкой разбора на SIM', $s.ParseFailures),
@@ -2190,7 +2276,7 @@ $problems
   <table>
 $table
   </table>
-  <h2>Банковские SMS с запуска шлюза</h2>
+  <h2>Банковские SMS — накопительные счётчики из parts.json</h2>
   <table>
 $(if ($bankRows) { @($bankRows) -join "`n" } else { '      <tr><td>пока не было</td></tr>' })
   </table>
@@ -2219,6 +2305,13 @@ function Test-GatewayRunning {
         $u = [DateTime]::Parse($s.UpdatedUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
         return ([DateTime]::UtcNow - $u).TotalMinutes -lt 2
     } catch { return $false }
+}
+
+function Enter-DataLock {
+    # OS-owned handle, released even after a killed process. Status freshness is informational.
+    $dir = Join-Path $DataRoot 'check'
+    New-Item -ItemType Directory -Force -Path $dir -ErrorAction Stop | Out-Null
+    return [IO.File]::Open((Join-Path $dir 'gateway.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 }
 
 function Measure-HtmlArithmetic {
@@ -2358,16 +2451,19 @@ function Get-ReplayPdus {
     param([string]$from)
     $pdus = [System.Collections.Generic.List[object]]::new()
     $seen = @{}
+    $Script:ReplayDuplicateCount = 0
     if ($from -eq 'log') {
         foreach ($e in (Split-CmglReply (Read-TextFile $logPath))) {
-            if (-not $e.Complete -or $seen.ContainsKey($e.Pdu)) { continue }
+            if (-not $e.Complete) { continue }
+            if ($seen.ContainsKey($e.Pdu)) { $Script:ReplayDuplicateCount++; continue }
             $seen[$e.Pdu] = $true
             $pdus.Add(@{ Index = $e.Index; Pdu = $e.Pdu })
         }
     } elseif (Test-Path -LiteralPath $journalPath) {
         foreach ($line in (Read-TextFile $journalPath) -split "`r?`n") {
             $f = $line -split "`t"
-            if ($f.Count -lt 5 -or $seen.ContainsKey($f[4])) { continue }
+            if ($f.Count -lt 5) { continue }
+            if ($seen.ContainsKey($f[4])) { $Script:ReplayDuplicateCount++; continue }
             $seen[$f[4]] = $true
             $pdus.Add(@{ Index = [int]$f[2]; Pdu = $f[4] })
         }
@@ -2375,68 +2471,98 @@ function Get-ReplayPdus {
     return ,$pdus
 }
 
+function Get-ReplayMessages {
+    param([string]$from)
+    $snapshot = Export-State
+    $console = $Script:LogToConsole
+    try {
+        $Script:LogToConsole = $true
+        $pdus = Get-ReplayPdus $from
+        $Script:PendingMessages = @{}; $Script:FlushedGroups = @{}
+        $messages = [System.Collections.Generic.List[object]]::new()
+        $failed = [System.Collections.Generic.List[object]]::new()
+        foreach ($p in $pdus) {
+            $m = Parse-PDU-Message $p.Pdu $p.Index 6>$null
+            if (-not $m) { $failed.Add(@{ PduKey=(Get-PduKey $p.Pdu); Reason=$Script:LastParseError }); continue }
+            if ($m.IsMultipart) { $done = Process-MultipartMessage $m 6>$null } else { $done = Process-SingleMessage $m }
+            if ($done) { $messages.Add($done) }
+        }
+        foreach ($g in $Script:PendingMessages.Values) { $messages.Add((New-GroupMessage $g $true)) }
+        return @{ Pdus = $pdus.Count; DuplicatePdus=$Script:ReplayDuplicateCount; Messages = $messages; Failed = $failed }
+    } finally { Import-State $snapshot; $Script:LogToConsole = $console }
+}
+
+function Read-ArchiveRecords {
+    $records = [System.Collections.Generic.List[object]]::new()
+    foreach ($line in (Read-ArchiveSet)) {
+        if ($line -match '^"([^ "]+ [^"]+)"\t"([^"]*)"\t"(.*)"$') {
+            $sender = $Matches[2]; $text = $Matches[3]; $dt = $Matches[1]
+            $records.Add(@{ Dt=$dt; Sender=($sender -replace ' \(INCOMPLETE: [^)]*\)$', ''); Text=$text
+                Incomplete=($sender -match 'INCOMPLETE' -or $text -match 'INCOMPLETE|\[MISSING PART'); Line=$line })
+        }
+    }
+    return ,$records
+}
+
+function Get-ArchiveComparison {
+    param([hashtable]$message, $records)
+    if ($message.ArchiveLine -and @($records | Where-Object { $_.Line -ceq $message.ArchiveLine }).Count) { return 'present' }
+    $line = Format-ArchiveLine $message
+    if (@($records | Where-Object { $_.Line -ceq $line }).Count) { return 'present' }
+    $same = @($records | Where-Object { $_.Dt -eq "$($message.Date) $($message.Time)" -and $_.Sender -eq $message.PhoneName -and -not $_.Incomplete })
+    if (-not $same.Count) { return 'missing' }
+    $whole = $message.Text -replace '\s', ''
+    $pieces = @($same | ForEach-Object { $_.Text -replace '\s', '' } | Where-Object { $_ })
+    if (@($pieces | Where-Object { -not $whole.Contains($_) }).Count -eq 0) { return 'other form' }
+    return 'differs'
+}
+
 function Invoke-Replay {
+    param([string]$from, [string]$since, [bool]$apply, [string[]]$keys=@(), [string]$until='')
+    $lock = $null
+    if ($apply) {
+        try { $lock = Enter-DataLock } catch { Write-Host 'Data directory is locked: stop the gateway before -Apply.'; return 2 }
+    }
+    try { return (Invoke-ReplayCore $from $since $apply $keys $until) }
+    catch { Write-Host "Replay failed: $_"; return 1 }
+    finally { if ($lock) { $lock.Dispose() } }
+}
+
+function Invoke-ReplayCore {
     # Re-parses raw PDUs with the current code, joins multipart, and compares the result with
     # _sms_archive.txt line by line. Dry run lists what is missing; -Apply appends the missing
     # lines and their HTML rows (both idempotent). Never sends a notification.
-    param([string]$from, [string]$since, [bool]$apply)
-    if ($apply -and (Test-GatewayRunning)) { Write-Host 'The gateway is running (status.json is fresh): stop the task \sms_to_email before -Apply.'; return 2 }
-    $pdus = Get-ReplayPdus $from
-    $Script:PendingMessages = @{}
-    $Script:FlushedGroups = @{}
-    $messages = [System.Collections.Generic.List[object]]::new()
-    $failed = 0
-    foreach ($p in $pdus) {
-        $m = Parse-PDU-Message $p.Pdu $p.Index
-        if (-not $m) { $failed++; Write-Host "does not parse ($($Script:LastParseError)): $($p.Pdu.Substring(0, [Math]::Min(40, $p.Pdu.Length)))..."; continue }
-        if ($m.IsMultipart) {
-            $done = Process-MultipartMessage $m
-            if ($done) { $messages.Add($done) }
-        } else {
-            $messages.Add((Process-SingleMessage $m))
-        }
-    }
-    foreach ($g in $Script:PendingMessages.Values) { $g.Timestamp = '2000-01-01 00:00:00' }
-    foreach ($m in (Process-IncompleteMultipart)) { $messages.Add($m) }
-    $archive = Read-ArchiveSet
-    # Lines by time and sender: an SMS archived before as fragments or with other spacing is
-    # there in another form, and adding it whole would give CRM the operation twice.
-    $byKey = @{}
-    foreach ($line in $archive) {
-        if ($line -match '^"([^"]*)"\t"([^"]*?)(?: \(INCOMPLETE: [^)]*\))?"\t"(.*)"$') {
-            $k = "$($Matches[1])|$($Matches[2])"
-            if (-not $byKey.ContainsKey($k)) { $byKey[$k] = [System.Collections.Generic.List[string]]::new() }
-            $byKey[$k].Add($Matches[3])
-        }
-    }
-    $squeeze = { param($s) ($s -replace '\[MISSING PART \d+\]|\[INCOMPLETE: [^\]]*\]|\s', '') }
+    param([string]$from, [string]$since, [bool]$apply, [string[]]$keys=@(), [string]$until='')
+    Assert-DayRange $since $until
+    $replay = Get-ReplayMessages $from
+    $records = Read-ArchiveRecords
     $counts = [ordered]@{ present = 0; 'other form' = 0; differs = 0; missing = 0 }
     $missing = [System.Collections.Generic.List[object]]::new()
-    foreach ($m in $messages) {
-        if ($since -and $m.Date -lt $since) { continue }
-        $state = 'missing'
-        if ($archive.Contains((Format-ArchiveLine $m))) { $state = 'present' }
-        elseif ($byKey.ContainsKey("$($m.Date) $($m.Time)|$($m.PhoneName)")) {
-            $whole = & $squeeze $m.Text
-            $pieces = @($byKey["$($m.Date) $($m.Time)|$($m.PhoneName)"] | ForEach-Object { & $squeeze $_ } | Where-Object { $_ })
-            $state = if (@($pieces | Where-Object { -not $whole.Contains($_) }).Count -eq 0) { 'other form' } else { 'differs' }
-        }
+    $html = [System.Collections.Generic.List[object]]::new()
+    foreach ($m in $replay.Messages) {
+        if (-not (Test-MessageSelection $m $since $until $keys)) { continue }
+        $state = Get-ArchiveComparison $m $records
         $counts[$state]++
         if ($state -ne 'present') {
             Write-Host "  ${state}: $($m.Date) $($m.Time) $($m.PhoneName)$(if ($m.IsIncomplete) { ' (incomplete)' }) | $($m.Text.Substring(0, [Math]::Min(60, $m.Text.Length)))"
         }
         if ($state -eq 'missing') { $missing.Add($m) }
+        if ($state -in 'missing', 'present') { $html.Add($m) }
     }
-    Write-Host "PDUs: $($pdus.Count) ($from), not parsed: $failed, messages: $(($counts.Values | Measure-Object -Sum).Sum) - $(($counts.Keys | ForEach-Object { "$_ $($counts[$_])" }) -join ', ')"
+    Write-Host "PDUs: $($replay.Pdus) ($from), not parsed: $($replay.Failed.Count), messages: $(($counts.Values | Measure-Object -Sum).Sum) - $(($counts.Keys | ForEach-Object { "$_ $($counts[$_])" }) -join ', ')"
     Write-Host "  other form: the archive has this time and sender, as fragments or with other spacing; differs: it has another text there. Only missing ones are written by -Apply."
     if (-not $apply) { if ($missing.Count) { Write-Host 'Dry run: nothing written (-Apply writes the missing lines).' }; return 0 }
-    $written = 0
+    $written = 0; $htmlErrors = 0
     foreach ($m in $missing) {
         if (-not (Write-ArchiveFile $m)) { Write-Host 'archive write failed, stopped'; return 1 }
         $written++
-        try { [void](Update-HtmlArchive -message $m) } catch { Write-Host "  HTML not updated for $($m.Date) $($m.Time): $_" }
     }
-    Write-Host "Written to the archive: $written"
+    foreach ($m in $html) {
+        try { [void](Update-HtmlArchive -message $m -Reconcile) }
+        catch { $htmlErrors++; Write-Host "  HTML not updated for $($m.Date) $($m.Time): $_" }
+    }
+    Write-Host "Written to the archive: $written; HTML errors: $htmlErrors"
+    if ($htmlErrors -or $replay.Failed.Count) { return 1 }
     return 0
 }
 
@@ -2454,7 +2580,7 @@ function Repair-HtmlTable {
     $leftover = $Script:RowRegex.Replace($body.Text, '').Trim()
     if ($leftover) { throw "markup outside the rows: $($leftover.Substring(0, [Math]::Min(80, $leftover.Length)))" }
     $items = [System.Collections.Generic.List[object]]::new()
-    $stats = @{ Rows = $ms.Count; Duplicates = 0; Added = 0; Corrected = 0; UnknownBefore = 0; Moved = 0 }
+    $stats = @{ Rows = $ms.Count; Duplicates = 0; Added = 0; Corrected = 0; UnknownBefore = 0; Moved = 0; Ambiguous = 0 }
     $seq = 0
     $prevDt = ''
     foreach ($m in $ms) {
@@ -2475,15 +2601,26 @@ function Repair-HtmlTable {
     foreach ($x in $extra) {
         $t = [datetime]::ParseExact($x.Dt, 'yyyy.MM.dd HH:mm:ss', $null)
         $twin = $null
-        $best = [double]::MaxValue
+        $candidates = [System.Collections.Generic.List[object]]::new()
         foreach ($r in @($byAmount["$($x.Css)|$([Math]::Round([double]$x.Inc + [double]$x.Exp, 2))"])) {
             if (-not $r -or $r.Matched -or -not $r.Time) { continue }
             $gap = [Math]::Abs(($r.Time - $t).TotalSeconds)
-            if ($gap -gt 120 -or $gap -ge $best) { continue }
-            if ((Get-RowKind $r $computed) -eq 'computed' -and $r.Comment -cne $x.Comment) { continue }
-            $twin = $r
-            $best = $gap
+            if ($gap -gt 120) { continue }
+            if ($x.EventId -and $r.EventId -and $r.EventId -cne $x.EventId) { continue }
+            if ($computed -and $r.Comment -cne $x.Comment) { continue }
+            $candidates.Add($r)
         }
+        $identified = @($candidates | Where-Object { $x.EventId -and $_.EventId -ceq $x.EventId })
+        if ($x.EventId -and -not $identified.Count -and @($items | Where-Object { $_.EventId -ceq $x.EventId }).Count) {
+            # The known event disagrees with the new parser's fields; do not add another ID.
+            $stats.Ambiguous++; continue
+        }
+        $exact = @($candidates | Where-Object { $_.Dt -eq $x.Dt -and (Get-NormalizedComment $_.Comment) -ceq (Get-NormalizedComment $x.Comment) })
+        if ($identified.Count -eq 1) { $twin = $identified[0] }
+        elseif ($exact.Count -eq 1) { $twin = $exact[0] }
+        elseif ($computed -and -not $x.EventId -and $exact.Count -gt 1) { continue } # identical real operations already present
+        elseif ($candidates.Count -eq 1) { $twin = $candidates[0] }
+        elseif ($candidates.Count -gt 1) { $stats.Ambiguous++; continue }
         if ($twin) {
             $twin.Matched = $true
             if ((Get-RowKind $twin $computed) -eq 'anchor' -and $null -ne $x.Bal -and
@@ -2519,14 +2656,29 @@ function Repair-HtmlTable {
     return @{ Html = $out; Stats = $stats }
 }
 
+function Get-NormalizedComment {
+    param([string]$text)
+    return ([Net.WebUtility]::HtmlDecode($text) -replace '\s+', ' ').Trim()
+}
+
 function Invoke-RebuildHtml {
+    param([string]$which, [bool]$fromArchive, [bool]$apply)
+    $lock = $null
+    if ($apply) {
+        try { $lock = Enter-DataLock } catch { Write-Host 'Data directory is locked: stop the gateway before -Apply.'; return 2 }
+    }
+    try { return (Invoke-RebuildHtmlCore $which $fromArchive $apply) }
+    catch { Write-Host "Rebuild failed: $_"; return 1 }
+    finally { if ($lock) { $lock.Dispose() } }
+}
+
+function Invoke-RebuildHtmlCore {
     # -RebuildHtml <bank|all> [-FromArchive] [-Apply]. Dry run writes the rebuilt page to
     # check\rebuild-preview\ (not served by Apache) and prints what changes; -Apply keeps a
     # dated copy of the page (<page>.bak-yyyyMMdd-HHmmss) and swaps the rebuilt one in.
     param([string]$which, [bool]$fromArchive, [bool]$apply)
     $banks = if ($which -eq 'all') { @($Script:BankArchives.Keys) } else { @($which) }
     foreach ($b in $banks) { if (-not $Script:BankArchives.Contains($b)) { Write-Host "Unknown bank '$b': $(@($Script:BankArchives.Keys) -join ', ') or all"; return 2 } }
-    if ($apply -and (Test-GatewayRunning)) { Write-Host 'The gateway is running (status.json is fresh): stop the task \sms_to_email before -Apply.'; return 2 }
     $lines = @()
     if ($fromArchive -and (Test-Path -LiteralPath $archivePath)) {
         $lines = @((Read-TextFile $archivePath) -split "`r?`n" | ForEach-Object {
@@ -2535,10 +2687,11 @@ function Invoke-RebuildHtml {
     }
     $previewDir = Join-Path $DataRoot 'check\rebuild-preview'
     New-Item -ItemType Directory -Force -Path $previewDir | Out-Null
+    $errors = 0
     foreach ($bank in $banks) {
         $cfg = $Script:BankArchives[$bank]
         $path = Join-Path $archiveDir $cfg.File
-        if (-not (Test-Path -LiteralPath $path)) { Write-Host "$($cfg.File): not found"; continue }
+        if (-not (Test-Path -LiteralPath $path)) { Write-Host "$($cfg.File): not found"; $errors++; continue }
         $html = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
         $extra = @(foreach ($l in $lines) {
             if ($l.Sender -ne $bank) { continue }
@@ -2548,6 +2701,7 @@ function Invoke-RebuildHtml {
         $r = Repair-HtmlTable $html $cfg.Computed $extra
         $out = Set-ArchiveUi $r.Html $cfg.Computed
         $s = $r.Stats
+        if ($s.Ambiguous) { $errors++; Write-Host "  ambiguous SMS matches: $($s.Ambiguous); balances left unchanged" }
         Write-Host ("{0}: rows {1} -> {2}, unknown rows {3} -> {4}, repeated rows dropped {5}, rows out of date order {6}, balances corrected from SMS {7}, added from the archive {8}, inconsistent rows {9} -> {10}" -f
             $cfg.File, $s.Rows, $s.RowsAfter, $s.UnknownBefore, $s.UnknownAfter, $s.Duplicates, $s.Moved, $s.Corrected, $s.Added,
             (Measure-HtmlArithmetic $html), (Measure-HtmlArithmetic $out))
@@ -2555,25 +2709,237 @@ function Invoke-RebuildHtml {
         [System.IO.File]::WriteAllText($preview, $out, [System.Text.UTF8Encoding]::new($true))
         Write-Host "  preview: $preview"
         if ($apply) {
-            $backup = "$path.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+            $backup = "$path.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')-$(New-ShortId)"
             Copy-Item -LiteralPath $path -Destination $backup
             Write-FileAtomic $path $out ([System.Text.UTF8Encoding]::new($true))
             Write-Host "  written; previous page kept as $backup"
         }
     }
+    if ($errors) { return 1 }
     return 0
+}
+
+function Get-SmsExplanation {
+    param([hashtable]$message, $contract=$null)
+    $parsed = $null
+    $class = 'non-bank'
+    if ($message.IsIncomplete -or $message.Text -match 'INCOMPLETE|\[MISSING PART') {
+        $class = if ($message.Text -match 'multipart conflict') { 'ambiguous' } else { 'incomplete' }
+    } elseif ($Script:BankArchives.Contains([string]$message.PhoneName)) {
+        $parsed = ConvertFrom-BankSms $message.PhoneName $message.Text
+        if ($parsed) {
+            $class = if ($parsed.Css -eq 'snapshot') { 'snapshot' } elseif ($parsed.Amount -gt 0) { 'operation' } else { 'suspicious' }
+        } else { $class = if (Test-FinancialText $message.Text) { 'unknown-format' } else { 'non-financial' } }
+    }
+    $crm = 'not-an-operation'
+    if ($class -eq 'operation') {
+        $crm = 'sms-parser; verify CRM import separately'
+        if (-not $contract) { $contract = Get-BankContract }
+        $excluded = @($contract.cases | Where-Object { $_.bank -eq $message.PhoneName -and $_.gateway -and -not $_.crm -and $_.gateway.css -eq $parsed.Css -and $_.gateway.comment -ceq $parsed.Comment })
+        if ($excluded.Count) { $crm = 'HTML-only; intentionally excluded from CRM SMS parser' }
+    }
+    return [ordered]@{
+        EventId=$message.EventId; PduKeys=@($message.PduKeys); Sender=$message.Phone; Alias=$message.PhoneName
+        Date="$($message.Date) $($message.Time)"; TimestampTrusted=([bool](Get-MessageTime $message) -and -not $message.ArchiveOnly)
+        TimestampEvidence=$(if ($message.ArchiveOnly) { 'archive timestamp; SCTS provenance unknown' } else { 'valid SCTS; not independently verified' })
+        Text=$message.Text
+        Multipart=[ordered]@{ Merged=[bool]$message.IsMerged; Received=$message.ReceivedCount; Total=$message.TotalParts; Note=$message.Note }
+        Classification=$class; Parsed=$parsed; CrmRoute=$crm
+        HtmlExclusion=$(if ($class -notin 'operation','snapshot') { $class } else { '' })
+    }
+}
+
+function Get-BankContract {
+    $path = Join-Path $PSScriptRoot 'tests\fixtures\bank-sms-contract.json'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'bank-sms-contract.json is required for audit/explain; use a checkout with tests/fixtures' }
+    return (Read-TextFile $path | ConvertFrom-Json)
+}
+
+function Get-HtmlEvidence {
+    param([hashtable]$message, $explanation, [hashtable]$cache=@{})
+    if ($explanation.Classification -notin 'operation','snapshot') { return 'not-required' }
+    $bank = $Script:BankArchives[[string]$message.PhoneName]
+    $path = Join-Path $archiveDir $bank.File
+    if (-not $cache.ContainsKey($path)) {
+        try {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $cache[$path]=@{ State='missing-page' } }
+            else {
+                $body = Get-TableBody (Read-TextFile $path)
+                $cache[$path]=@{ Rows=@($Script:RowRegex.Matches($body.Text) | ForEach-Object { ConvertTo-HtmlRow $_ }) }
+            }
+        } catch { $cache[$path]=@{ State='unreadable-page' } }
+    }
+    if ($cache[$path].State) { return $cache[$path].State }
+    $rows = $cache[$path].Rows
+    $entry = New-HtmlEntry $explanation.Parsed $explanation.Date $bank.Computed
+    $identified = @($rows | Where-Object { $message.EventId -and $_.EventId -ceq $message.EventId })
+    $matches = @($rows | Where-Object {
+        $_.Css -eq $entry.Css -and $_.Dt -eq $entry.Dt -and
+        (Get-NormalizedComment $_.Comment) -ceq (Get-NormalizedComment $entry.Comment) -and
+        [Math]::Abs([double]$_.Inc - [double]$entry.Inc) -lt 0.005 -and
+        [Math]::Abs([double]$_.Exp - [double]$entry.Exp) -lt 0.005 -and
+        ($bank.Computed -or ($null -eq $_.Bal -and $null -eq $entry.Bal) -or ($null -ne $_.Bal -and $null -ne $entry.Bal -and [Math]::Abs($_.Bal - $entry.Bal) -lt 0.005))
+    })
+    if ($identified.Count -eq 1) { if ($matches -contains $identified[0]) { return 'present' }; return 'differs' }
+    if ($identified.Count -gt 1 -or $matches.Count -gt 1) { return 'ambiguous' }
+    if ($matches.Count -eq 1) { return 'present' }
+    return 'missing-operation'
+}
+
+function Test-MessageSelection {
+    param([hashtable]$message, [string]$since, [string]$until, [string[]]$keys)
+    if ($since -and $message.Date -lt $since) { return $false }
+    if ($until -and $message.Date -gt $until) { return $false }
+    if ($keys.Count -and -not @($message.PduKeys | Where-Object { $_ -in $keys }).Count) { return $false }
+    return $true
+}
+
+function Assert-DayRange {
+    param([string]$since, [string]$until)
+    foreach ($day in $since, $until) {
+        if ($day) { [void][datetime]::ParseExact($day, 'yyyy.MM.dd', [Globalization.CultureInfo]::InvariantCulture) }
+    }
+    if ($since -and $until -and $since -gt $until) { throw '-Since must not be after -Until' }
+}
+
+function Get-PipelineAudit {
+    param([string]$from='journal', [string]$since='', [string]$until='', [string[]]$keys=@())
+    Assert-DayRange $since $until
+    $replay = Get-ReplayMessages $from
+    $records = Read-ArchiveRecords
+    $state = $null; $stateStatus = 'missing'
+    if (Test-Path -LiteralPath $pendingPath -PathType Leaf) {
+        try {
+            $state = ConvertTo-PlainData (Read-TextFile $pendingPath | ConvertFrom-Json)
+            if ($state -isnot [hashtable]) { throw 'state is not an object' }
+            $stateStatus = 'loaded'
+        }
+        catch { $stateStatus = 'unreadable' }
+    }
+    $results = [Collections.Generic.List[object]]::new()
+    $plan = [Collections.Generic.List[object]]::new()
+    $messages = [Collections.Generic.List[object]]::new()
+    foreach ($m in $replay.Messages) { $messages.Add($m) }
+    $contract = Get-BankContract
+    $htmlCache = @{}
+    # Accepted work can survive only in parts.json if the journal write failed.
+    $savedMessages = @($state.Outbox) + @($state.PendingMessages.Values | Where-Object { $_ -is [hashtable] } | ForEach-Object { New-GroupMessage $_ $true })
+    foreach ($m in $savedMessages) {
+        if (-not $m -or @($messages | Where-Object {
+            ($m.EventId -and $_.EventId -eq $m.EventId) -or (Format-ArchiveLine $_) -ceq (Format-ArchiveLine $m)
+        }).Count) { continue }
+        $m.StateOnly = $true
+        $messages.Add($m)
+    }
+    # Archive-only records remain visible; their journal provenance is unknown.
+    foreach ($r in $records) {
+        if (@($messages | Where-Object { (Format-ArchiveLine $_) -ceq $r.Line }).Count) { continue }
+        $d, $t = $r.Dt -split ' '
+        $messages.Add(@{ PhoneName=$r.Sender; Date=$d; Time=$t; Text=$r.Text; IsIncomplete=$r.Incomplete; ArchiveOnly=$true; ArchiveLine=$r.Line })
+    }
+    foreach ($m in $messages) {
+        if (-not (Test-MessageSelection $m $since $until $keys)) { continue }
+        $e = Get-SmsExplanation $m $contract
+        $archive = Get-ArchiveComparison $m $records
+        $html = Get-HtmlEvidence $m $e $htmlCache
+        $inQueue = @($state.Outbox | Where-Object { $_ -and (($m.EventId -and $_.EventId -eq $m.EventId) -or (Format-ArchiveLine $_) -ceq (Format-ArchiveLine $m)) }).Count
+        $parts = @($state.PendingMessages.Values | Where-Object { @($_.PduKeys.Keys | Where-Object { $_ -in $m.PduKeys }).Count }).Count
+        $e.Journal = $(if ($m.ArchiveOnly -or $m.StateOnly) { 'not-found' } else { 'present' })
+        $e.SavedOutbox = $inQueue; $e.SavedPartGroups = $parts; $e.Archive = $archive; $e.Html = $html
+        $results.Add($e)
+        $safe = $e.Classification -notin 'ambiguous','incomplete','suspicious' -and $archive -notin 'differs','other form'
+        if ($safe -and ($archive -eq 'missing' -or $html -in 'missing-operation','missing-page')) {
+            $action = if ($m.StateOnly) { 'Resume saved outbox; incomplete groups require review' } elseif ($m.ArchiveOnly) { 'RebuildHtml -FromArchive' } else { 'Replay' }
+            $plan.Add([ordered]@{ EventId=$m.EventId; PduKeys=@($m.PduKeys); Date=$e.Date; Bank=$m.PhoneName
+                Action=$action; MissingArchive=($archive -eq 'missing'); MissingHtml=($html -in 'missing-operation','missing-page'); Apply=$false })
+        }
+    }
+    return [ordered]@{ Source=$from; Pdus=$replay.Pdus; DuplicatePdus=$replay.DuplicatePdus; State=$stateStatus; StateRecovery=$state.Marks.StateRecovery
+        ParseFailures=@($replay.Failed); Messages=@($results); Plan=@($plan)
+        Note='Observed evidence only; balance differences do not prove a missing transaction. Review the plan before applying selected repairs.' }
+}
+
+function ConvertFrom-CandidateRule {
+    param($rule, [hashtable]$message)
+    if ($rule.bank -ne $message.PhoneName) { return $null }
+    if ($rule.css -notin 'credit','debit','snapshot') { throw 'candidate css must be credit, debit or snapshot' }
+    $rx = [regex]::new([string]$rule.text_pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase, [TimeSpan]::FromMilliseconds(100))
+    $m = $rx.Match($message.Text)
+    if (-not $m.Success) { return $null }
+    $amount = ConvertFrom-CellNumber ($m.Groups['amount'].Value -replace ',', '.')
+    $balance = ConvertFrom-CellNumber ($m.Groups['balance'].Value -replace ',', '.')
+    if ($rule.css -ne 'snapshot' -and -not ($amount -gt 0)) { throw 'candidate has no positive named amount' }
+    if ($rule.css -eq 'snapshot' -and $null -eq $balance) { throw 'candidate snapshot has no named balance' }
+    return @{ Css=[string]$rule.css; Amount=$amount; Bal=$balance; Comment=$m.Groups['comment'].Value }
+}
+
+function Get-CandidatePreview {
+    param([string]$path, [hashtable]$message)
+    $rule = Read-TextFile $path | ConvertFrom-Json
+    $checks = @(foreach ($c in (Get-BankContract).cases) {
+        $sample = @{ PhoneName=$c.bank; Text=$c.text }
+        $p = ConvertFrom-CandidateRule $rule $sample
+        $matched = [bool]$p
+        if (-not $p) { $p = ConvertFrom-BankSms $c.bank $c.text }
+        $ok = (-not $p -and -not $c.gateway) -or ($p -and $c.gateway -and $p.Css -eq $c.gateway.css -and
+            [Math]::Abs([double]$p.Amount - [double]$c.gateway.amount) -lt 0.005 -and
+            (($null -eq $p.Bal -and $null -eq $c.gateway.balance) -or ($null -ne $p.Bal -and $null -ne $c.gateway.balance -and [Math]::Abs($p.Bal - $c.gateway.balance) -lt 0.005)) -and
+            $p.Comment -ceq $c.gateway.comment)
+        @{ Case=$c.id; CandidateMatched=$matched; ContractPassed=[bool]$ok; Parsed=$p }
+    })
+    return @{ Selected=(ConvertFrom-CandidateRule $rule $message); Contract=$checks
+        ContractPassed=(@($checks | Where-Object { -not $_.ContractPassed }).Count -eq 0); Installed=$false }
+}
+
+function Get-MessageExplanation {
+    param([string]$selection, [string]$from='journal', [string]$candidate='')
+    $m = $null
+    if ($selection -match '^archive:(\d+)$') {
+        $n = [int]$Matches[1]
+        $records = @((Read-ArchiveRecords) | Sort-Object Dt, Sender, Text)
+        if ($n -lt 1 -or $n -gt $records.Count) { throw 'archive record number is outside the archive' }
+        $r = $records[$n-1]; $d, $t = $r.Dt -split ' '
+        $m = @{ PhoneName=$r.Sender; Date=$d; Time=$t; Text=$r.Text; IsIncomplete=$r.Incomplete; ArchiveOnly=$true }
+    } else {
+        $replay = Get-ReplayMessages $from
+        $found = @($replay.Messages | Where-Object { $selection -in $_.PduKeys })
+        if ($found.Count -ne 1) {
+            $failure = @($replay.Failed | Where-Object PduKey -eq $selection)
+            if ($failure.Count) { return @{ PduKey=$selection; Classification='parse-error'; TimestampTrusted=$false; Reason=$failure[0].Reason } }
+            throw 'PDU hash must select exactly one reconstructed message'
+        }
+        $m = $found[0]
+    }
+    $explanation = Get-SmsExplanation $m
+    if ($candidate) { $explanation.Candidate = Get-CandidatePreview $candidate $m }
+    return $explanation
 }
 
 if ($dotSourced) { return }
 
 $Script:LogToConsole = $maintenance
 if ($maintenance) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 }
+if (@(@($Diagnose,$Replay,$Audit,[bool]$Explain,[bool]$RebuildHtml) | Where-Object { $_ }).Count -gt 1) { Write-Host 'Choose one maintenance mode.'; exit 2 }
+if (($Audit -or $Explain) -and $Apply) { Write-Host 'Audit and Explain are read-only; -Apply is not supported.'; exit 2 }
+if ($Audit -or $Explain) {
+    try {
+        $result = if ($Audit) { Get-PipelineAudit $From $Since $Until $PduKey } else { Get-MessageExplanation $Explain $From $CandidateRule }
+        ConvertTo-Json -InputObject $result -Depth 14
+        exit 0
+    } catch { Write-Host "Analysis failed: $_"; exit 1 }
+}
 if ($Diagnose) { exit (Invoke-Diagnose) }
-if ($Replay) { exit (Invoke-Replay $From $Since $Apply) }
+if ($Replay) { exit (Invoke-Replay $From $Since $Apply $PduKey $Until) }
 if ($RebuildHtml) { exit (Invoke-RebuildHtml $RebuildHtml $FromArchive $Apply) }
 
 # Initialization
+try { $gatewayLock = Enter-DataLock } catch { Write-Host 'Data directory is locked by another gateway or maintenance process.'; exit 2 }
+try {
 $Script:Version = Get-ScriptVersion $PSCommandPath
+foreach ($rule in @($config.notification_rules)) {
+    if (-not $rule.sender -or -not $rule.text_pattern -or [int]$rule.ttl_seconds -le 0 -or [int]$rule.priority -lt 0) { throw 'invalid notification_rules entry' }
+    [void][regex]::new([string]$rule.text_pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase, [TimeSpan]::FromMilliseconds(100))
+}
 [void](Load-Parts)
 Update-ArchiveUiAll
 Write-Host "=== PDU SMS PROCESSOR STARTED (version $($Script:Version)) ==="
@@ -2583,6 +2949,7 @@ Write-LogFile "[$(Get-Date -Format 'u')] STARTED version $($Script:Version): $($
 while ($true) {
     $started = Get-Date
     try {
+        if ($Script:StateLoadBlocked) { Write-Status; Start-Sleep -Seconds 15; continue }
         Write-Host "[$($started.ToString('HH:mm:ss'))] Checking for messages... (Pending: $($Script:PendingMessages.Count), outbox: $($Script:Outbox.Count), notifications: $($Script:Notifications.Count))"
         Cleanup-ProcessedPdus
         Invoke-RetryRequest
@@ -2608,3 +2975,4 @@ while ($true) {
     Write-Host "wait 15 sec ..."
     Start-Sleep -Seconds 15
 }
+} finally { $gatewayLock.Dispose() }

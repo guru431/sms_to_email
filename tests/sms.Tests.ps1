@@ -10,6 +10,8 @@ BeforeAll {
         New-Item -ItemType Directory -Force -Path (Join-Path $Root $d) | Out-Null
     }
     Copy-Item (Join-Path $PSScriptRoot '..\sms.ps1') $Root -Force
+    New-Item -ItemType Directory -Force -Path (Join-Path $Root 'tests\fixtures') | Out-Null
+    Copy-Item (Join-Path $PSScriptRoot 'fixtures\bank-sms-contract.json') (Join-Path $Root 'tests\fixtures') -Force
     . (Join-Path $Root 'sms.ps1')
 
     $Clock = @{ Now = [datetime]'2026-10-05 12:00:00' }
@@ -33,6 +35,8 @@ BeforeAll {
         $Script:Health.MemUsed = $null
         $Script:Health.MemTotal = $null
         $Script:LogThrottle = @{}
+        $Script:StateLoadBlocked = $false
+        $script:config = $null
         foreach ($d in 'check', 'log') {
             Get-ChildItem -LiteralPath (Join-Path $Root $d) -Force | Remove-Item -Recurse -Force
         }
@@ -181,6 +185,360 @@ BeforeAll {
 
 AfterAll {
     Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Describe 'Регрессии сохранности SMS' {
+    BeforeEach {
+        Reset-Gateway
+        Mock Get-Date { if ($Format) { $Clock.Now.ToString($Format) } else { $Clock.Now } }
+        Mock Start-Sleep { $Clock.Now = $Clock.Now.AddMilliseconds(100) }
+        Mock Send-SmsEmail { $true }
+        Mock Send-TelegramChunk { $true }
+        $Clock.Now = [datetime]'2026-10-05 12:00:00'
+    }
+
+    It 'неоднозначная опоздавшая часть остаётся конфликтной и не попадает в HTML' {
+        Process-MultipartMessage (New-Part 17 1 'Счет 4080. Зачисление ' -time '10:00:00') | Out-Null
+        Process-MultipartMessage (New-Part 17 1 'Счет 4080. Зачисление ' -time '10:10:00') | Out-Null
+        # Две независимые ранее отправленные группы с одним reference.
+        $g = $Script:PendingMessages.Values | Select-Object -First 1
+        $other = ConvertTo-PlainData (($g | ConvertTo-Json -Depth 8) | ConvertFrom-Json)
+        $other.Time = '10:10:00'; $other.ReceivedParts['1'] = 'другое начало '
+        $Script:PendingMessages['other'] = $other
+        foreach ($g in $Script:PendingMessages.Values) { $g.Timestamp = '2026-10-05 10:00:00' }
+        Process-IncompleteMultipart | Out-Null
+        $m = Process-MultipartMessage (New-Part 17 2 '100.00 RUB. Контрагент Банк.' -time '10:00:00')
+        $m.IsIncomplete | Should -BeTrue
+        $m.Text | Should -Match 'INCOMPLETE: multipart conflict'
+        Update-HtmlArchive $m | Should -Be ''
+    }
+
+    It 'сбой чекпоинта после HTML не повторяет ИП, разные Id сохраняют две операции' {
+        $path = New-TestArchive 'ip_business_archive.html' '1 000.00' 'snapshot'
+        $m = New-Sms 'IP-Business' 'Счет 4080. Списание 100.00 RUB. Контрагент Банк.'
+        Add-OutboxMessage $m
+        Save-Parts | Should -BeTrue
+        Mock Save-Parts { $false }
+        Invoke-Delivery ($Clock.Now.AddSeconds(60))
+        Restart-Gateway
+        Invoke-Delivery ($Clock.Now.AddSeconds(60))
+        (Get-Rows $path).Count | Should -Be 1
+        Add-OutboxMessage (New-Sms 'IP-Business' $m.Text)
+        Invoke-Delivery ($Clock.Now.AddSeconds(60))
+        (Get-Rows $path).Count | Should -Be 2
+    }
+
+    It 'пересборка сопоставляет одинаковые суммы по контрагенту' {
+        $a = New-HtmlEntry @{ Css='credit'; Amount=100; Bal=200; Comment='payer A' } '2026.10.05 11:00:00' $false
+        $b = New-HtmlEntry @{ Css='credit'; Amount=100; Bal=300; Comment='payer B' } $a.Dt $false
+        $html = '<tbody>' + (New-HtmlRow $a.Css $a.Dt $a.Bal $a.Inc $a.Exp $a.Comment) + (New-HtmlRow $b.Css $b.Dt $b.Bal $b.Inc $b.Exp $b.Comment) + '</tbody>'
+        $r = Repair-HtmlTable $html $false @($b, $a)
+        $r.Stats.Corrected | Should -Be 0
+        $r.Html | Should -Match '200.00</td><td>payer A'
+        $r.Html | Should -Match '300.00</td><td>payer B'
+    }
+
+    It 'один PDU в двух индексах принимается один раз, два разных — дважды' {
+        $pdu = New-TestPdu 'one'
+        $port = New-ModemPort (New-CmglList @($pdu, $pdu, (New-TestPdu 'two')))
+        Invoke-ModemPass $port | Should -Be 'ok'
+        $Script:Outbox.Count | Should -Be 2
+        (Get-Deleted $port).Count | Should -Be 3
+    }
+
+    It 'повтор PDU внутри пачки тоже откатывается, когда состояние не сохранилось' {
+        $pdu = New-TestPdu 'one'
+        $port = New-ModemPort (New-CmglList @($pdu,$pdu))
+        Mock Save-Parts { $false }
+        Invoke-ModemPass $port | Should -Be 'ok'
+        $Script:Outbox.Count | Should -Be 0
+        $Script:ProcessedPdus.Count | Should -Be 0
+        (Get-Deleted $port).Count | Should -Be 0
+    }
+
+    It 'оба повреждённых состояния сохраняются, пустое не записывается' {
+        [IO.File]::WriteAllText($pendingPath, '{broken')
+        [IO.File]::WriteAllText("$pendingPath.bak", '{older')
+        Load-Parts | Should -BeFalse
+        Save-Parts | Should -BeFalse
+        @(Get-Problems) -join ' ' | Should -Match 'восстанов'
+        [IO.File]::ReadAllText($pendingPath) | Should -Be '{broken'
+        [IO.File]::ReadAllText("$pendingPath.bak") | Should -Be '{older'
+    }
+
+    It 'восстановление резервной версии остаётся проблемой после успешного сохранения' {
+        Save-Parts | Should -BeTrue
+        Save-Parts | Should -BeTrue
+        [IO.File]::WriteAllText($pendingPath, '{broken')
+        Load-Parts | Should -BeTrue
+        Save-Parts | Should -BeTrue
+        @(Get-Problems) -join ' ' | Should -Match 'восстанов'
+    }
+
+    It 'оборванный хвост не поглощает следующую SMS: <name>' -ForEach @(
+        @{ name='UTF-8'; enc=[Text.Encoding]::UTF8 }, @{ name='UTF-16 LE'; enc=[Text.Encoding]::Unicode }
+    ) {
+        $before = @(Get-ChildItem -LiteralPath $archiveDir -Filter '_sms_archive.txt.tail-*').Count
+        [IO.File]::WriteAllText($archivePath, '"2026.10.04 11:00', $enc)
+        $m = New-Sms '900' 'следующая'
+        Write-ArchiveFile $m | Should -BeTrue
+        (Get-ArchiveLines) | Should -Contain (Format-ArchiveLine $m)
+        @(Get-ChildItem -LiteralPath $archiveDir -Filter '_sms_archive.txt.tail-*').Count | Should -Be ($before + 1)
+    }
+
+    It 'невалидная SCTS не превращается в текущее время' {
+        $pdu = New-TestPdu 'bad date'
+        $pdu = $pdu.Substring(0, 26) + '31' + $pdu.Substring(28) # месяц 13
+        Parse-PDU-Message $pdu 0 | Should -BeNullOrEmpty
+        $Clock.Now = $Clock.Now.AddSeconds(1)
+        Parse-PDU-Message $pdu 0 | Should -BeNullOrEmpty
+        [IO.File]::WriteAllText($journalPath, "now`tread`t0`tv`t$pdu`t`r`n")
+        Invoke-Replay 'journal' '' $true | Should -Be 1
+        $Clock.Now = $Clock.Now.AddSeconds(1)
+        Invoke-Replay 'journal' '' $true | Should -Be 1
+        Test-Path $archivePath | Should -BeFalse
+    }
+
+    It 'Replay восстанавливает целое, когда в архиве только INCOMPLETE' {
+        $pdu = New-TestPdu 'полный текст'
+        [IO.File]::WriteAllText($journalPath, "now`tread`t0`tv`t$pdu`t`r`n")
+        $m = New-Sms '+79001234567' 'полный [MISSING PART 2] [INCOMPLETE: 1/2 parts]'
+        $m.IsIncomplete=$true; $m.ReceivedCount=1; $m.TotalParts=2
+        Write-ArchiveFile $m | Should -BeTrue
+        Invoke-Replay 'journal' '' $true | Should -Be 0
+        (Get-ArchiveLines).Count | Should -Be 2
+    }
+
+    It 'Replay сообщает ошибку HTML и исправляет её при повторе с уже записанным TSV' {
+        $pdu = New-TestPdu 'Счет 4080. Списание 100.00 RUB. Контрагент Банк.' -number '12345'
+        $phoneBook['+12345']='IP-Business'
+        [IO.File]::WriteAllText($journalPath, "now`tread`t0`tv`t$pdu`t`r`n")
+        $path = Join-Path $archiveDir 'ip_business_archive.html'
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        Invoke-Replay 'journal' '' $true | Should -Be 1
+        $path = New-TestArchive 'ip_business_archive.html' '1 000.00' 'snapshot'
+        Invoke-Replay 'journal' '' $true | Should -Be 0
+        Invoke-Replay 'journal' '' $true | Should -Be 0
+        (Get-Rows $path).Count | Should -Be 1
+        (Get-ArchiveLines).Count | Should -Be 1
+    }
+
+    It 'неуспешный PDU-режим и текстовый список не обновляют heartbeat' {
+        $port = New-ModemPort (New-CmglList @((New-TestPdu 'one')))
+        Mock Read-AtReply { param($port, $timeoutMs) if ($port.Sent[-1] -like 'AT+CMGF=*') { "`r`nERROR`r`n" } else { "`r`nOK`r`n" } }
+        Invoke-ModemPass $port | Should -Be 'error'
+        Test-Path $checkPath | Should -BeFalse
+    }
+
+    It 'неразобранный текстовый CMGL с OK — ошибка, следующий PDU-список исправен' {
+        $port = New-ModemPort "`r`n+CMGL: 1,`"REC READ`",`"900`",,`"26/10/05,11:00:00+12`"`r`nSMS`r`nOK`r`n"
+        Invoke-ModemPass $port | Should -Be 'error'
+        Test-Path $checkPath | Should -BeFalse
+        $port.List = New-CmglList @((New-TestPdu 'one'))
+        Invoke-ModemPass $port | Should -Be 'ok'
+    }
+
+    It '51 недоставленное уведомление остаётся доступным для ручного повтора' {
+        1..51 | ForEach-Object { $Script:FailedNotifications.Add(@{Id="job$_"; Email=@{State='failed'}; Telegram=@{State='off'}}) }
+        Cleanup-ProcessedPdus
+        $Script:FailedNotifications.Count | Should -Be 51
+        New-Item -ItemType File -Path $retryFlagPath | Out-Null
+        Invoke-RetryRequest
+        $Script:Notifications.Count | Should -Be 51
+        $Script:Notifications[0].Id | Should -Be 'job1'
+    }
+
+    It 'эксклюзивная блокировка защищает шлюз и -Apply независимо от status.json' {
+        [IO.File]::WriteAllText($statusPath, '{"UpdatedUtc":"2000-01-01T00:00:00Z"}')
+        $lock = Enter-DataLock
+        try {
+            { Enter-DataLock } | Should -Throw
+            Invoke-Replay 'journal' '' $true | Should -Be 2
+            Invoke-RebuildHtml 'all' $false $true | Should -Be 2
+        } finally { $lock.Dispose() }
+        $next = Enter-DataLock
+        $next.Dispose()
+    }
+
+    It 'сбой сохранения ручного повтора сохраняет задания и флаг запроса' {
+        $Script:FailedNotifications.Add(@{Id='retry1'; Email=@{State='failed'}; Telegram=@{State='off'}})
+        New-Item -ItemType File -Path $retryFlagPath | Out-Null
+        Mock Save-Parts { $false }
+        Invoke-RetryRequest
+        Test-Path $retryFlagPath | Should -BeTrue
+        $Script:FailedNotifications.Count | Should -Be 1
+        $Script:FailedNotifications[0].Email.State | Should -Be 'failed'
+        $Script:Notifications.Count | Should -Be 0
+    }
+}
+
+Describe 'Сверка и объяснение SMS' {
+    BeforeEach {
+        Reset-Gateway
+        $Clock.Now = [datetime]'2026-10-05 12:00:00'
+        Mock Get-Date { if ($Format) { $Clock.Now.ToString($Format) } else { $Clock.Now } }
+        $phoneBook['+12341']='IP-Business'
+        $phoneBook['+12342']='Alfa-Bank'
+        $phoneBook['+12343']='Sberbank'
+    }
+
+    It 'сверка различает потерянный HTML, INCOMPLETE, повторный PDU и неоперационную SMS; ремонт выборочный' {
+        New-TestArchive 'ip_business_archive.html' '1 000.00' 'snapshot' | Out-Null
+        $operation = New-TestPdu 'Счет 4080. Списание 100.00 RUB. Контрагент Банк.' -number '12341'
+        $incomplete = New-TestPdu 'начало ' -number '12341' -udh @(0,3,21,2,1)
+        $login = New-TestPdu 'Kod dlya vhoda: 1234' -number '12342'
+        $unknown = New-TestPdu 'Новая покупка 123.00 RUB.' -number '12343'
+        $raw = @($operation,$incomplete,$login,$unknown,$operation)
+        [IO.File]::WriteAllLines($journalPath, @($raw | ForEach-Object { "now`tread`t0`tv`t$_`t" }), [Text.Encoding]::UTF8)
+        Write-ArchiveFile (Process-SingleMessage (Parse-PDU-Message $operation 0)) | Should -BeTrue
+        $before = Get-FileHash $journalPath
+        $a = Get-PipelineAudit
+        $a.DuplicatePdus | Should -Be 1
+        @($a.Messages | Where-Object Html -eq 'missing-operation').Count | Should -Be 1
+        @($a.Messages | Where-Object Classification -eq 'incomplete').Count | Should -Be 1
+        @($a.Messages | Where-Object Classification -eq 'non-financial').Count | Should -Be 1
+        @($a.Messages | Where-Object Classification -eq 'unknown-format').Count | Should -Be 1
+        $key = Get-PduKey $operation
+        Invoke-Replay 'journal' '' $true @($key) | Should -Be 0
+        $after = Get-PipelineAudit 'journal' '2026.10.05' '2026.10.05' @($key)
+        $after.Messages.Count | Should -Be 1
+        $after.Messages[0].Html | Should -Be 'present'
+        $after.Plan.Count | Should -Be 0
+        (Get-ArchiveLines).Count | Should -Be 1
+        (Get-FileHash $journalPath).Hash | Should -Be $before.Hash
+        $Script:Notifications.Count | Should -Be 0
+    }
+
+    It 'объяснение операции, кода, неполной и неизвестной денежной SMS различается, файловых записей нет' {
+        $pdus = @(
+            (New-TestPdu 'Счет 4080. Списание 100.00 RUB. Контрагент Банк.' -number '12341'),
+            (New-TestPdu 'Kod dlya vhoda: 1234' -number '12342'),
+            (New-TestPdu 'начало ' -number '12341' -udh @(0,3,22,2,1)),
+            (New-TestPdu 'Новая покупка 123.00 RUB.' -number '12343')
+        )
+        [IO.File]::WriteAllLines($journalPath, @($pdus | ForEach-Object { "now`tread`t0`tv`t$_`t" }), [Text.Encoding]::UTF8)
+        $classes = @($pdus | ForEach-Object { (Get-MessageExplanation (Get-PduKey $_)).Classification })
+        $classes -join ',' | Should -Be 'operation,non-financial,incomplete,unknown-format'
+        Test-Path $archivePath | Should -BeFalse
+        Test-Path $pendingPath | Should -BeFalse
+        Test-Path $logPath | Should -BeFalse
+    }
+
+    It 'контракт объясняет намеренное исключение из SMS-парсера CRM' {
+        $case = (Get-BankContract).cases | Where-Object id -eq 'sber-atm-withdrawal'
+        $e = Get-SmsExplanation (New-Sms $case.bank $case.text)
+        $e.CrmRoute | Should -Match 'HTML-only'
+        $e.Classification | Should -Be 'operation'
+    }
+
+    It 'сверка видит принятую Outbox без записи в PDU-журнале' {
+        Add-OutboxMessage (New-Sms 'Alfa-Bank' 'Postupilo 10.00 schet *0001. Ostatok 110.00')
+        Save-Parts | Should -BeTrue
+        $a = Get-PipelineAudit
+        $a.Messages.Count | Should -Be 1
+        $a.Messages[0].Journal | Should -Be 'not-found'
+        $a.Messages[0].SavedOutbox | Should -Be 1
+        $a.Plan[0].Action | Should -Match 'Resume saved outbox'
+    }
+
+    It 'кандидат правила проверяется на выбранной записи и всех форматах, но не устанавливается' {
+        $m = New-Sms 'Sberbank' 'Новая покупка 123.00 RUB магазин'
+        Write-ArchiveFile $m | Should -BeTrue
+        $path = Join-Path $Root 'candidate.json'
+        [IO.File]::WriteAllText($path, '{"bank":"Sberbank","css":"debit","text_pattern":"^Новая покупка (?<amount>\\d+\\.\\d+) RUB (?<comment>.+)$"}', [Text.Encoding]::UTF8)
+        try {
+            $e = Get-MessageExplanation 'archive:1' 'journal' $path
+            $e.Classification | Should -Be 'unknown-format'
+            $e.Candidate.Selected.Amount | Should -Be 123
+            $e.Candidate.Contract.Count | Should -Be (Get-BankContract).cases.Count
+            $e.Candidate.ContractPassed | Should -BeTrue
+            $e.Candidate.Installed | Should -BeFalse
+            ConvertFrom-BankSms 'Sberbank' $m.Text | Should -BeNullOrEmpty
+        } finally { Remove-Item -LiteralPath $path -Force }
+    }
+
+    It 'неоднозначный слабый поиск не меняет остатки' {
+        $a = New-HtmlRow 'credit' '2026.10.05 11:00:00' 200 100 0 'payer A'
+        $b = New-HtmlRow 'credit' '2026.10.05 11:00:00' 300 100 0 'payer B'
+        $x = New-HtmlEntry @{Css='credit'; Amount=100; Bal=999; Comment='payer C'} '2026.10.05 11:00:00' $false
+        $r = Repair-HtmlTable "<tbody>$a$b</tbody>" $false @($x)
+        $r.Stats.Ambiguous | Should -Be 1
+        $r.Stats.Corrected | Should -Be 0
+        $r.Stats.Added | Should -Be 0
+    }
+
+    It 'пересборка сохраняет два одинаковых настоящих события ИП с разными Id' {
+        $path = New-TestArchive 'ip_business_archive.html' '1 000.00' 'snapshot'
+        $m = New-Sms 'IP-Business' 'Счет 4080. Списание 100.00 RUB. Контрагент Банк.'
+        $m.Id='event1'; Update-HtmlArchive $m | Out-Null
+        $m.Id='event2'; Update-HtmlArchive $m | Out-Null
+        Write-ArchiveFile $m | Should -BeTrue
+        Invoke-RebuildHtml 'IP-Business' $true $true | Should -Be 0
+        $rows = Get-Rows $path
+        @($rows | Where-Object Css -eq 'debit').Count | Should -Be 2
+        $html = Read-TextFile $path
+        $html | Should -Match 'sms-event:event1'
+        $html | Should -Match 'sms-event:event2'
+    }
+}
+
+Describe 'Приоритет и срок уведомлений' {
+    BeforeEach {
+        Reset-Gateway
+        $Clock.Now = [datetime]'2026-10-05 12:00:00'
+        Mock Get-Date { if ($Format) { $Clock.Now.ToString($Format) } else { $Clock.Now } }
+        $email='recipient@example.com'; $mail_srv='smtp'
+        $tg_token='YOUR_BOT_TOKEN'; $tg_chat_id='YOUR_CHAT_ID'
+        $config = @{ notification_rules=@(@{sender='Alfa-Bank'; text_pattern='^Kod dlya vhoda'; priority=10; ttl_seconds=120}) }
+        $script:SentTexts = [Collections.Generic.List[string]]::new()
+        Mock Send-SmsEmail { param($messages) $script:SentTexts.Add($messages[0].Text); $true }
+    }
+    It 'готовый новый код обгоняет старый дайджест, денежное сообщение не истекает' {
+        $money = New-Sms 'Alfa-Bank' 'Postupilo 10.00 schet *0001. Ostatok 110.00' '2026.10.05 11:00:00'
+        $code = New-Sms 'Alfa-Bank' 'Kod dlya vhoda: 1234' '2026.10.05 12:00:00'
+        $Script:Notifications.Add((New-NotificationJob 'Alfa-Bank' @($money)))
+        $Script:Notifications.Add((New-NotificationJob 'Alfa-Bank' @($code)))
+        Send-Notifications ($Clock.Now.AddSeconds(60)) | Should -BeTrue
+        $script:SentTexts -join '|' | Should -Be "$($code.Text)|$($money.Text)"
+    }
+    It 'истёкший код не отправляется и не оживает через retry-notify, банковская операция повторяется' {
+        $code = New-Sms 'Alfa-Bank' 'Kod dlya vhoda: 1234' '2026.10.05 11:50:00'
+        $job = New-NotificationJob 'Alfa-Bank' @($code)
+        $Script:Notifications.Add($job)
+        Send-Notifications ($Clock.Now.AddSeconds(60)) | Should -BeTrue
+        $job.Email.State | Should -Be 'expired'
+        $Script:FailedNotifications.Count | Should -Be 1
+        New-Item -ItemType File -Path $retryFlagPath | Out-Null
+        Invoke-RetryRequest
+        $Script:Notifications.Count | Should -Be 0
+        $script:SentTexts.Count | Should -Be 0
+        $money = New-Sms 'Alfa-Bank' 'Postupilo 10.00 schet *0001. Ostatok 110.00'
+        $Script:Notifications.Add((New-NotificationJob 'Alfa-Bank' @($money)))
+        Mock Send-SmsEmail { $script:LastSendError='offline'; $false }
+        Send-Notifications ($Clock.Now.AddSeconds(60)) | Should -BeTrue
+        $Script:Notifications[0].Email.State | Should -Be 'pending'
+        $Script:Notifications[0].Email.ExpiresAt | Should -Be ''
+    }
+
+    It 'срок проверяется по каждому каналу: письмо дошло, Telegram к этому времени истёк' {
+        $tg_token='TOKEN'; $tg_chat_id='1'
+        $code = New-Sms 'Alfa-Bank' 'Kod dlya vhoda: 1234' '2026.10.05 11:58:01'
+        $job = New-NotificationJob 'Alfa-Bank' @($code)
+        $Script:Notifications.Add($job)
+        Mock Send-SmsEmail { $Clock.Now = $Clock.Now.AddSeconds(2); $true }
+        Mock Send-TelegramChunk { throw 'expired channel must not send' }
+        Send-Notifications ($Clock.Now.AddSeconds(60)) | Should -BeTrue
+        $job.Email.State | Should -Be 'sent'
+        $job.Telegram.State | Should -Be 'expired'
+    }
+
+    It 'широкое правило кодов не ограничивает срок денежной или неизвестной денежной SMS' {
+        $config.notification_rules[0].text_pattern='.*'
+        $money = New-Sms 'Alfa-Bank' 'Postupilo 10.00 schet *0001. Ostatok 110.00'
+        $unknown = New-Sms 'Alfa-Bank' 'Новая покупка 100.00 RUB'
+        Get-NotificationPolicy $money | Should -BeNullOrEmpty
+        Get-NotificationPolicy $unknown | Should -BeNullOrEmpty
+    }
 }
 
 Describe 'Decode-7BitGSM' {
@@ -734,7 +1092,7 @@ Describe 'Уведомления' {
         }
         $Script:Notifications.Count | Should -Be 0
         $Script:FailedNotifications.Count | Should -Be 1
-        (Get-Problems $Clock.Now) -join '|' | Should -Match 'не доставлены за сутки: 1'
+        (Get-Problems $Clock.Now) -join '|' | Should -Match 'не доставлены: 1'
         New-Item -ItemType File -Path $retryFlagPath | Out-Null
         Invoke-RetryRequest
         Test-Path -LiteralPath $retryFlagPath | Should -BeFalse
