@@ -9,6 +9,9 @@ config.json
 # локальные настройки Claude Code и claude-switch (.env — с ключами)
 .claude/
 
+# Project-local test and maintenance scratch files.
+.tmp/
+
 # Private deployment settings and gateway data.
 /site.json
 /archive/

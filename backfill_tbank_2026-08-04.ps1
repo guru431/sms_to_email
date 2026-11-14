@@ -23,31 +23,40 @@ if ($html -match '<tr class="') {
 # Take the functions from the working script instead of reimplementing them: dot-sourced, it
 # only defines them (no config.json, no main loop), and -DataRoot points its archive paths
 # at a scratch directory holding a copy of the archive.
-$Script:ArchiveRoot = Join-Path ([IO.Path]::GetTempPath()) "tbank-backfill-$PID"
-$workHtml = Join-Path $Script:ArchiveRoot 'archive\tbank_archive.html'
-New-Item -ItemType Directory -Force -Path (Split-Path -Parent $workHtml) | Out-Null
-Copy-Item -LiteralPath $HtmlPath $workHtml -Force
-. (Join-Path $PSScriptRoot 'sms.ps1') -DataRoot $Script:ArchiveRoot
+$workRoot = Join-Path $PSScriptRoot ('.tmp\tbank-backfill-' + [guid]::NewGuid().ToString('N'))
+$workHtml = Join-Path $workRoot 'archive\tbank_archive.html'
+try {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $workHtml) | Out-Null
+    Copy-Item -LiteralPath $HtmlPath $workHtml -Force
+    . (Join-Path $PSScriptRoot 'sms.ps1') -DataRoot $workRoot
 
-# By the sender field: "T-Bank" inside the text of another bank's SMS is not a T-Bank operation.
-$lines = Get-Content -LiteralPath $ArchiveTxt | Where-Object { $_ -match '^"[^"]*"\t"T-Bank"\t' }
-"строк T-Bank в архиве: $($lines.Count)"
+    # By the sender field: "T-Bank" inside the text of another bank's SMS is not a T-Bank operation.
+    $lines = @(Get-Content -Encoding UTF8 -LiteralPath $ArchiveTxt | Where-Object { $_ -match '^"[^"]*"\t"T-Bank"\t' })
+    "строк T-Bank в архиве: $($lines.Count)"
 
-foreach ($line in $lines) {
-    # Fields are split by tabs (none inside an SMS); only the outer quotes are the format's.
-    $parts = $line -split "`t" | ForEach-Object { $_ -replace '^"|"$', '' }
-    if ($parts.Count -lt 3) { continue }
-    $d, $t = $parts[0] -split ' ', 2
-    Update-HtmlArchive -message @{
-        PhoneName = $parts[1]
-        Text      = $parts[2]
-        Date      = $d
-        Time      = $t
-    } | Out-Null
+    foreach ($line in $lines) {
+        # Fields are split by tabs (none inside an SMS); only the outer quotes are the format's.
+        $parts = $line -split "`t" | ForEach-Object { $_ -replace '^"|"$', '' }
+        if ($parts.Count -lt 3) { continue }
+        $stamp = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact($parts[0], 'yyyy.MM.dd HH:mm:ss',
+                [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$stamp)) {
+            Write-Warning 'Skipping T-Bank archive record with an invalid timestamp.'
+            continue
+        }
+        $d, $t = $parts[0] -split ' ', 2
+        Update-HtmlArchive -message @{
+            PhoneName = $parts[1]
+            Text      = $parts[2]
+            Date      = $d
+            Time      = $t
+        } | Out-Null
+    }
+
+    $html = [System.IO.File]::ReadAllText($workHtml, [System.Text.Encoding]::UTF8)
+} finally {
+    if (Test-Path -LiteralPath $workRoot) { Remove-Item -LiteralPath $workRoot -Recurse -Force }
 }
-
-$html = [System.IO.File]::ReadAllText($workHtml, [System.Text.Encoding]::UTF8)
-Remove-Item -LiteralPath $Script:ArchiveRoot -Recurse -Force
 # Update-HtmlArchive indents relative to the row it inserts before, so replaying an empty
 # archive leaves a ragged left edge. The other archives are aligned to six spaces.
 $html = [regex]::Replace($html, '(?m)^\s+(<tr class=")', '      $1')

@@ -10,6 +10,7 @@ BeforeAll {
         New-Item -ItemType Directory -Force -Path (Join-Path $Root $d) | Out-Null
     }
     Copy-Item (Join-Path $PSScriptRoot '..\sms.ps1') $Root -Force
+    Copy-Item (Join-Path $PSScriptRoot '..\backfill_tbank_2026-08-04.ps1') $Root -Force
     New-Item -ItemType Directory -Force -Path (Join-Path $Root 'tests\fixtures') | Out-Null
     Copy-Item (Join-Path $PSScriptRoot 'fixtures\bank-sms-contract.json') (Join-Path $Root 'tests\fixtures') -Force
     . (Join-Path $Root 'sms.ps1')
@@ -1032,6 +1033,29 @@ Describe 'Split-TelegramText' {
         $hs = [string][char]0xD83D
         $chunks = Split-TelegramText "$hs&amp;xyz" 5
         $chunks -join '|' | Should -BeExactly "$hs|&amp;|xyz"
+    }
+}
+
+Describe 'T-Bank backfill' {
+    BeforeEach { Reset-Gateway }
+
+    It 'пропускает повреждённые даты и сохраняет корректную операцию' {
+        $path = New-TestArchive 'tbank_archive.html' ''
+        $text = 'Снятие, карта *0000. 50 RUB. Банкомат Т-Банка. Доступно 100 RUB'
+        $lines = @('', 'bad', '2026.02.30 12:00:00', '2026.08.04 25:00:00',
+                   '2026.08.04', '2026.08.04 12:00:00') | ForEach-Object {
+            '"' + $_ + '"' + "`t" + '"T-Bank"' + "`t" + '"' + $text + '"'
+        }
+        [IO.File]::WriteAllLines($archivePath, [string[]]$lines, [Text.Encoding]::UTF8)
+
+        & (Join-Path $Root 'backfill_tbank_2026-08-04.ps1') -ArchiveTxt $archivePath -HtmlPath $path
+
+        $rows = Get-Rows $path 0
+        $rows.Count | Should -Be 1
+        $rows[0].Dt | Should -BeExactly '2026.08.04 12:00:00'
+        $rows[0].Expense | Should -Be '50.00'
+        $rows[0].Balance | Should -Be '100.00'
+        [IO.File]::ReadAllLines($archivePath).Count | Should -Be 6
     }
 }
 
