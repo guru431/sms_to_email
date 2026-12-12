@@ -15,17 +15,23 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$html = [System.IO.File]::ReadAllText($HtmlPath, [System.Text.Encoding]::UTF8)
-if ($html -match '<tr class="') {
-    throw "$HtmlPath уже содержит операции — повторный прогон удвоил бы историю"
-}
-
-# Take the functions from the working script instead of reimplementing them: dot-sourced, it
-# only defines them (no config.json, no main loop), and -DataRoot points its archive paths
-# at a scratch directory holding a copy of the archive.
-$workRoot = Join-Path $PSScriptRoot ('.tmp\tbank-backfill-' + [guid]::NewGuid().ToString('N'))
-$workHtml = Join-Path $workRoot 'archive\tbank_archive.html'
+$HtmlPath = Convert-Path -LiteralPath $HtmlPath
+$targetRoot = [IO.Directory]::GetParent([IO.Path]::GetDirectoryName($HtmlPath)).FullName
+. (Join-Path $PSScriptRoot 'sms.ps1') -DataRoot $targetRoot
+$targetLock = Enter-DataLock
+$workRoot = $null
 try {
+    $html = Read-TextFile $HtmlPath
+    if ($html -match '<tr class="') {
+        throw "$HtmlPath уже содержит операции — повторный прогон удвоил бы историю"
+    }
+
+    # Reuse the gateway's parser with archive paths pointing at a scratch copy.
+    $workBase = Join-Path $PSScriptRoot '.tmp'
+    $workDir = New-Item -ItemType Directory -Path $workBase -Force
+    if ($workDir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Scratch directory is a reparse point' }
+    $workRoot = Join-Path $workBase ('tbank-backfill-' + [guid]::NewGuid().ToString('N'))
+    $workHtml = Join-Path $workRoot 'archive\tbank_archive.html'
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $workHtml) | Out-Null
     Copy-Item -LiteralPath $HtmlPath $workHtml -Force
     . (Join-Path $PSScriptRoot 'sms.ps1') -DataRoot $workRoot
@@ -53,20 +59,19 @@ try {
         } | Out-Null
     }
 
-    $html = [System.IO.File]::ReadAllText($workHtml, [System.Text.Encoding]::UTF8)
-} finally {
-    if (Test-Path -LiteralPath $workRoot) { Remove-Item -LiteralPath $workRoot -Recurse -Force }
-}
-# Update-HtmlArchive indents relative to the row it inserts before, so replaying an empty
-# archive leaves a ragged left edge. The other archives are aligned to six spaces.
-$html = [regex]::Replace($html, '(?m)^\s+(<tr class=")', '      $1')
-# Footer: the same wording the other archives use.
-$stamp = (Get-Date -Format 'yyyy-MM-dd HH:mm')
-$html = $html -replace '(Операций: \d+ &nbsp;\|&nbsp; Неизвестных: \d+)(?!\s*&nbsp;\|&nbsp; Создано)',
-                       "`$1`n    &nbsp;|&nbsp; Создано: $stamp"
-Write-FileAtomic $HtmlPath $html ([System.Text.UTF8Encoding]::new($true))
+    $html = Read-TextFile $workHtml
+    # Align statement rows and add the historical backfill timestamp to the footer.
+    $html = [regex]::Replace($html, '(?m)^\s+(<tr class=")', '      $1')
+    $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm'
+    $html = $html -replace '(Операций: \d+ &nbsp;\|&nbsp; Неизвестных: \d+)(?!\s*&nbsp;\|&nbsp; Создано)',
+                           "`$1`n    &nbsp;|&nbsp; Создано: $stamp"
+    Write-FileAtomic $HtmlPath $html ([Text.UTF8Encoding]::new($true))
 
-$rows = ([regex]::Matches($html, '<tr class="(\w+)">') | Group-Object { $_.Groups[1].Value } |
-         ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
-"строк в архиве: $rows"
-"итоговый остаток: $(Get-LastHtmlBalance $html)"
+    $rows = ([regex]::Matches($html, '<tr class="(\w+)">') | Group-Object { $_.Groups[1].Value } |
+             ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
+    "строк в архиве: $rows"
+    "итоговый остаток: $(Get-LastHtmlBalance $html)"
+} finally {
+    $targetLock.Dispose()
+    if ($workRoot -and (Test-Path -LiteralPath $workRoot)) { Remove-Item -LiteralPath $workRoot -Recurse -Force }
+}

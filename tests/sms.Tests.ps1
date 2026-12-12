@@ -24,19 +24,26 @@ BeforeAll {
         $Script:Outbox = [System.Collections.Generic.List[object]]::new()
         $Script:Notifications = [System.Collections.Generic.List[object]]::new()
         $Script:FailedNotifications = [System.Collections.Generic.List[object]]::new()
+        $Script:NotificationHistory = [System.Collections.Generic.List[object]]::new()
+        $Script:PendingJournal = @{}
         $Script:ProcessedPdus = @{}
         $Script:ParseFailures = @{}
+        $Script:PendingJournal = @{}
+        $Script:AtNeedsSync = $false; $Script:AtSyncProbePending = $false; $Script:LastDeleteIndex = -1
         $Script:BankStats = @{}
         $Script:ModemTopology = $null
         $Script:Marks = @{ LastSmsAt = ''; LastQuarantineAt = ''; HtmlGaveUpAt = ''; HtmlGaveUpBank = '' }
         $Script:Health.Streak = 0
         $Script:Health.Modem = 'starting'
+        $Script:Health.LastOkAt = ''
+        $Script:Health.IncompletePdus = 0; $Script:Health.DeleteFailures = 0; $Script:Health.DeferredDeletes = 0
         $Script:Health.ArchiveError = ''
         $Script:Health.StateError = ''
         $Script:Health.MemUsed = $null
         $Script:Health.MemTotal = $null
         $Script:LogThrottle = @{}
         $Script:StateLoadBlocked = $false
+        $Script:StateUsingBackup = $false
         $script:config = $null
         foreach ($d in 'check', 'log') {
             Get-ChildItem -LiteralPath (Join-Path $Root $d) -Force | Remove-Item -Recurse -Force
@@ -50,6 +57,7 @@ BeforeAll {
         $Script:Outbox = [System.Collections.Generic.List[object]]::new()
         $Script:Notifications = [System.Collections.Generic.List[object]]::new()
         $Script:ProcessedPdus = @{}; $Script:ParseFailures = @{}
+        $Script:PendingJournal = @{}
         Load-Parts | Should -BeTrue
     }
 
@@ -99,7 +107,8 @@ BeforeAll {
             param($s)
             $this.Sent.Add($s)
             $cmd = $s.TrimEnd("`r")
-            $reply = if ($cmd -eq 'AT+CMGL=4') { $this.List } elseif ($cmd -like 'AT+CMGD=*') { $this.DeleteReply } else { "`r`nOK`r`n" }
+            $reply = if ($cmd -eq 'AT+CMGL=4') { $this.List } elseif ($cmd -like 'AT+CMGD=*') { $this.DeleteReply }
+            elseif ($cmd -eq 'AT+CMGF?') { "`r`n+CMGF: 0`r`n`r`nOK`r`n" } else { "`r`nOK`r`n" }
             $this.Queue.Enqueue($s + $reply)
         }
         $port | Add-Member -MemberType ScriptMethod -Name DiscardInBuffer -Value { $this.Queue.Clear(); $this.Discarded++ }
@@ -340,7 +349,11 @@ Describe 'Регрессии сохранности SMS' {
     }
 
     It '51 недоставленное уведомление остаётся доступным для ручного повтора' {
-        1..51 | ForEach-Object { $Script:FailedNotifications.Add(@{Id="job$_"; Email=@{State='failed'}; Telegram=@{State='off'}}) }
+        1..51 | ForEach-Object {
+            $job = New-NotificationJob 'example' @((New-Sms 'example' 'test'))
+            $job.Id = "job$_"; $job.Email.State = 'failed'
+            $Script:FailedNotifications.Add($job)
+        }
         Cleanup-ProcessedPdus
         $Script:FailedNotifications.Count | Should -Be 51
         New-Item -ItemType File -Path $retryFlagPath | Out-Null
@@ -362,7 +375,9 @@ Describe 'Регрессии сохранности SMS' {
     }
 
     It 'сбой сохранения ручного повтора сохраняет задания и флаг запроса' {
-        $Script:FailedNotifications.Add(@{Id='retry1'; Email=@{State='failed'}; Telegram=@{State='off'}})
+        $job = New-NotificationJob 'example' @((New-Sms 'example' 'test'))
+        $job.Id = 'retry1'; $job.Email.State = 'failed'
+        $Script:FailedNotifications.Add($job)
         New-Item -ItemType File -Path $retryFlagPath | Out-Null
         Mock Save-Parts { $false }
         Invoke-RetryRequest
@@ -426,10 +441,86 @@ Describe 'Сверка и объяснение SMS' {
     }
 
     It 'контракт объясняет намеренное исключение из SMS-парсера CRM' {
-        $case = (Get-BankContract).cases | Where-Object id -eq 'sber-atm-withdrawal'
-        $e = Get-SmsExplanation (New-Sms $case.bank $case.text)
-        $e.CrmRoute | Should -Match 'HTML-only'
-        $e.Classification | Should -Be 'operation'
+        foreach ($case in (Get-BankContract).cases | Where-Object gateway) {
+            $e = Get-SmsExplanation (New-Sms $case.bank $case.text)
+            if ($case.crm) { $e.CrmRoute | Should -Match '^sms-parser' -Because $case.id }
+            else { $e.CrmRoute | Should -Match '^HTML-only' -Because $case.id }
+        }
+    }
+
+    It 'перечисляет повреждённые строки и блокирует запись до проверки источников' {
+        $raw = New-TestPdu 'message'
+        [IO.File]::WriteAllLines($journalPath, @('broken', "now`tread`tXYZ`tv`t$raw`t", "now`tread`t0`tv`t$raw`t"))
+        [IO.File]::WriteAllText($archivePath, 'PRIVATE_TSV_FRAGMENT')
+        $a = Get-PipelineAudit
+        $a.Messages.Count | Should -Be 1
+        $a.SourceIssues.Count | Should -Be 3
+        $a.Coverage | Should -Be 'partial'
+        $a.Plan[0].Action | Should -Match 'Review source'
+        $a.SourceIssues | ConvertTo-Json | Should -Not -Match 'PRIVATE_TSV_FRAGMENT'
+        Invoke-Replay 'journal' '' $true @((Get-PduKey $raw)) | Should -Be 1
+        [IO.File]::ReadAllText($archivePath) | Should -Be 'PRIVATE_TSV_FRAGMENT'
+    }
+
+    It 'выборочный Replay учитывает только выбранные PDU и требует подтверждения целого чтения' {
+        $raw = New-TestPdu 'message'
+        $key = Get-PduKey $raw
+        [IO.File]::WriteAllLines($journalPath, @("now`tparse-failed`t0`tv`t$raw`tPDU of 20 bytes, declared TPDU length 60; attempt 1/3", "now`tparse-failed`t0`tv`t00`tbad"))
+        Invoke-Replay 'journal' '' $true @($key) | Should -Be 1
+        Test-Path $archivePath | Should -BeFalse
+        [IO.File]::AppendAllText($journalPath, "now`tread`t0`tv`t$raw`t`r`n")
+        Invoke-Replay 'journal' '' $true @($key) | Should -Be 0
+        Invoke-Replay 'journal' '' $true @('UNKNOWN') | Should -Be 1
+        (Get-PipelineAudit 'journal' '' '' @($key)).ParseFailures.Count | Should -Be 0
+        (Get-ArchiveLines).Count | Should -Be 1
+    }
+
+    It 'аудит отличает чужой ID, неверный банковский остаток и отсутствие страницы' {
+        $raw = New-TestPdu 'Счет 4080. Списание 100.00 RUB. Контрагент Банк.' -number '12341'
+        $key = Get-PduKey $raw
+        $message = Process-SingleMessage (Parse-PDU-Message $raw 0)
+        [IO.File]::WriteAllText($journalPath, "now`tread`t0`tv`t$raw`t`r`n")
+        $path = Join-Path $archiveDir 'ip_business_archive.html'
+        Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue
+        (Get-PipelineAudit).Plan[0].Action | Should -Match 'Restore verified HTML page'
+        $foreign = New-HtmlRow 'debit' '2026.10.05 11:36:00' 900 0 100 'Банк' 'other-id'
+        [IO.File]::WriteAllText($path, "<tbody>$foreign</tbody>")
+        $audit = Get-PipelineAudit
+        $audit.Messages[0].Html | Should -Be 'missing-operation'
+        $audit.HtmlEvidence[0].State | Should -Be 'source-not-found'
+        $snapshot = New-Sms 'IP-Business' ((Get-BankContract).cases | Where-Object id -eq 'ipd-snapshot').text
+        $snapshot.EventId = $key
+        $explanation = Get-SmsExplanation $snapshot
+        $entry = Get-StatementEntry $snapshot $explanation $true
+        $wrong = New-HtmlRow 'snapshot' $explanation.Date 1 0 0 $entry.Comment $key
+        [IO.File]::WriteAllText($path, "<tbody>$wrong</tbody>")
+        (Get-HtmlEvidence $snapshot $explanation) | Should -Be 'differs'
+    }
+
+    It 'Replay резервирует старую строку за одной комиссией, выводит HTML-план и применяет его идемпотентно' {
+        $path = New-TestArchive 'ip_business_archive.html' '1000.00' 'snapshot'
+        $raw = @((New-TestPdu 'Счет 4080. Списание 45.00 RUB. Контрагент Банк.' -number '12341'),
+                 (New-TestPdu 'Счет 4080. Списание 45.00 RUB. Контрагент  Банк.' -number '12341'))
+        [IO.File]::WriteAllLines($journalPath, @($raw | ForEach-Object { "now`tread`t0`tv`t$_`t" }))
+        foreach ($pdu in $raw) { Write-ArchiveFile (Process-SingleMessage (Parse-PDU-Message $pdu 0)) | Should -BeTrue }
+        $first = Process-SingleMessage (Parse-PDU-Message $raw[0] 0)
+        $legacy = $first.Clone(); $legacy.EventId = ''
+        Update-HtmlArchive $legacy | Out-Null
+        $before = (Get-FileHash $path).Hash
+        $preview = @(Invoke-Replay 'journal' '' $false 6>&1)
+        $preview[-1] | Should -Be 0
+        ($preview -join "`n") | Should -Match 'link-legacy-row'
+        ($preview -join "`n") | Should -Match 'add-operation'
+        (Get-FileHash $path).Hash | Should -Be $before
+        Invoke-Replay 'journal' '' $true | Should -Be 0
+        $after = (Get-FileHash $path).Hash
+        Invoke-Replay 'journal' '' $true | Should -Be 0
+        (Get-FileHash $path).Hash | Should -Be $after
+        $rows = @(Get-HtmlRows (Read-TextFile $path) | Where-Object Css -eq 'debit')
+        $rows.Count | Should -Be 2
+        $rows[-1].Bal | Should -Be 910
+        $rows.EventId | Should -Contain (Get-PduKey $raw[0])
+        $rows.EventId | Should -Contain (Get-PduKey $raw[1])
     }
 
     It 'сверка видит принятую Outbox без записи в PDU-журнале' {
@@ -681,6 +772,12 @@ Describe 'Read-AtReply' {
         Read-AtReply (New-FakePort @("AT+CMGD=3`r`r`n+CMS ERROR: 321`r`n")) 5000 | Should -Match 'CMS ERROR'
         ($Clock.Now - $before).TotalMilliseconds | Should -BeLessThan 1000
     }
+
+    It 'после таймаута синхронизация ждёт ответ команды с префиксом' {
+        $port = New-FakePort @("`r`nOK`r`n", "`r`n+CMGF: 0`r`n", "`r`nOK`r`n")
+        $reply = Read-AtReply $port 2000 "`r`n+CMGF:"
+        $reply | Should -Be "`r`n+CMGF: 0`r`n`r`nOK`r`n"
+    }
 }
 
 Describe 'Remove-ModemMessage' {
@@ -806,6 +903,7 @@ Describe 'Проход модема: SMS уходит с SIM только сох
         Mock Start-Sleep { $Clock.Now = $Clock.Now.AddSeconds(1) }
         Mock Get-Date { if ($Format) { $Clock.Now.ToString($Format) } else { $Clock.Now } }
         $email = $null; $tg_token = $null
+        $script:config = @{ archive_only = $true }
     }
 
     It 'удаление — после записи parts.json; архив — из очереди' {
@@ -947,10 +1045,142 @@ Describe 'Проход модема: SMS уходит с SIM только сох
         $Script:Health.MemUsed | Should -Be 22
         (Get-Problems $Clock.Now) -join '|' | Should -Match 'память модема почти заполнена: 22 из 23'
     }
+
+    It 'заголовок без строки PDU между корректными SMS отклоняет весь список' {
+        $list = New-CmglList @((New-TestPdu 'one'), (New-TestPdu 'two'))
+        $list = $list.Replace('+CMGL: 1,', "+CMGL: 20,0,,27`r`n+CMGL: 1,")
+        $port = New-ModemPort $list
+        Invoke-ModemPass $port | Should -Be 'error'
+        Test-Path -LiteralPath $checkPath | Should -BeFalse
+        Get-Deleted $port | Should -BeNullOrEmpty
+        $Script:Outbox.Count | Should -Be 0
+        $Script:ParseFailures.Count | Should -Be 0
+    }
+
+    It 'таймаут необязательной <cmd> оставляет следующий поздний OK за границей прохода' -ForEach @(
+        @{ cmd='AT^CURC=0' }, @{ cmd='AT+CSDH=1' }
+    ) {
+        param($cmd)
+        $port = New-ModemPort (New-CmglList @((New-TestPdu 'one')))
+        $Script:timedOutCommand = $cmd
+        Mock Read-AtReply {
+            param($port, $timeoutMs)
+            if ($port.Sent[-1].Trim() -eq $Script:timedOutCommand) { return '' }
+            return "`r`nOK`r`n"
+        }
+        Invoke-ModemPass $port | Should -Be 'error'
+        $port.Sent[-1].Trim() | Should -Be $cmd
+        $Script:AtNeedsSync | Should -BeTrue
+        Test-Path -LiteralPath $checkPath | Should -BeFalse
+    }
+
+    It 'несколько недочитанных SMS с общим префиксом не считаются попытками и не удаляются' {
+        $Script:ProcessedPdus[(Get-PduKey '00')] = Get-Stamp
+        foreach ($length in 28, 29) {
+            $port = New-ModemPort (New-CmglList @('00','00','00','00') -declared $length)
+            Invoke-ModemPass $port | Should -Be 'ok'
+            Get-Deleted $port | Should -BeNullOrEmpty
+            $Script:ParseFailures.Count | Should -Be 0
+        }
+        Get-IntakeProblems $Clock.Now | Should -Match 'неполные PDU'
+    }
+
+    It 'одинаковые полные PDU считаются одной неудачной попыткой за проход' {
+        $invalidPdu = New-TestPdu 'x' -udh @(0, 3, 7, 2, 5)
+        $port = New-ModemPort (New-CmglList @($invalidPdu,$invalidPdu,$invalidPdu,$invalidPdu))
+        Invoke-ModemPass $port | Should -Be 'ok'
+        Get-Deleted $port | Should -BeNullOrEmpty
+        $Script:ParseFailures[(Get-PduKey $invalidPdu)] | Should -Be 1
+    }
+
+    It 'так и не удалённый PDU после простоя старше недели не принимается заново' {
+        $pdu = New-TestPdu 'old queue item'; $list = New-CmglList @($pdu)
+        Invoke-ModemPass (New-ModemPort $list "`r`nERROR`r`n") | Should -Be 'ok'
+        $Clock.Now = $Clock.Now.AddDays(8)
+        Cleanup-ProcessedPdus
+        Invoke-ModemPass (New-ModemPort $list) | Should -Be 'ok'
+        $Script:Outbox.Count | Should -Be 1
+        $Script:ProcessedPdus[(Get-PduKey $pdu)] | Should -Be (Get-Stamp ($Clock.Now.AddSeconds(-1)))
+        $Clock.Now = $Clock.Now.AddDays(8)
+        Invoke-ModemPass (New-ModemPort (New-CmglList @())) | Should -Be 'ok'
+        $Script:ProcessedPdus.Count | Should -Be 0
+    }
+
+    It 'удаление без ответа ограничено и на следующем опросе пробует другую ячейку' {
+        $pdus = @(1..12 | ForEach-Object { New-TestPdu "message $_" })
+        $list = New-CmglList $pdus
+        $before = $Clock.Now
+        $first = New-ModemPort $list ''
+        Invoke-ModemPass $first | Should -Be 'ok'
+        ($Clock.Now - $before).TotalSeconds | Should -BeLessThan 22
+        Get-Deleted $first | Should -Be @('AT+CMGD=0')
+        $next = New-ModemPort $list ''
+        Invoke-ModemPass $next | Should -Be 'ok'
+        $next.Sent[0].Trim() | Should -Be 'AT+CMGF?'
+        Get-Deleted $next | Should -Be @('AT+CMGD=1')
+        Get-IntakeProblems $Clock.Now | Should -Match 'не подтверждает удаление SMS'
+        $Script:Outbox.Count | Should -Be 12
+    }
+
+    It 'сырой PDU дожидается журнала в parts.json, в том числе после перезапуска' {
+        $pdu = New-TestPdu 'private synthetic text'; $key = Get-PduKey $pdu
+        New-Item -ItemType Directory -Path $journalPath | Out-Null
+        try {
+            $port = New-ModemPort (New-CmglList @($pdu))
+            Invoke-ModemPass $port | Should -Be 'ok'
+            Get-Deleted $port | Should -Be @('AT+CMGD=0')
+            Restart-Gateway
+            $Script:PendingJournal[$key].Pdu | Should -BeExactly $pdu
+            Get-IntakeProblems $Clock.Now | Should -Match 'запись PDU-журнала отложена'
+        } finally { Remove-Item -LiteralPath $journalPath }
+        Flush-PendingJournal
+        $Script:PendingJournal.Count | Should -Be 0
+        $history = Get-PduHistory $key
+        $history.Observations.Stage -join ',' | Should -Be 'read,queued,state-saved'
+        $history.LastDeleteResult | Should -Be 'unknown'
+        ($history | ConvertTo-Json -Depth 8) | Should -Not -Match "private synthetic text|$pdu"
+        Restart-Gateway
+        $Script:PendingJournal.Count | Should -Be 0
+        $Script:Outbox.Count | Should -Be 1
+    }
+
+    It 'история различает принятие, запрос удаления и подтверждение модема' {
+        $pdu = New-TestPdu 'private synthetic text'; $key = Get-PduKey $pdu
+        Invoke-ModemPass (New-ModemPort (New-CmglList @($pdu)) "`r`nERROR`r`n") | Should -Be 'ok'
+        Invoke-ModemPass (New-ModemPort (New-CmglList @($pdu))) | Should -Be 'ok'
+        $history = Get-PduHistory $key
+        $history.Observations.Stage -join ',' | Should -Be 'read,queued,state-saved,delete-requested,delete-rejected,reread,delete-requested,deleted'
+        @($history.Observations.Pass | Sort-Object -Unique).Count | Should -Be 2
+        $history.LastConfirmedStage | Should -Be 'deleted'
+        $history.LastDeleteResult | Should -Be 'confirmed'
+        ($history | ConvertTo-Json -Depth 8) | Should -Not -Match "private synthetic text|$pdu"
+    }
 }
 
 Describe 'Сборка multipart' {
     BeforeEach { Reset-Gateway }
+
+    It 'начало в PendingMessages не скрывает старую группу из FlushedGroups' {
+        $old = New-Part 17 1 'Счет 4080. Списание ' -time '10:00:00'
+        Process-MultipartMessage $old | Out-Null
+        @($Script:PendingMessages.Values)[0].Timestamp = '2020-01-01 00:00:00'
+        Process-IncompleteMultipart | Out-Null
+        Process-MultipartMessage (New-Part 17 1 'Счет 4080. Зачисление ' -time '10:10:00') | Out-Null
+        Save-Parts | Should -BeTrue
+        Restart-Gateway
+        $late = New-Part 17 2 '100.00 RUB. Контрагент Банк.' -time '10:00:02'
+        $m = Process-MultipartMessage $late
+        $m.IsIncomplete | Should -BeTrue
+        $m.Text | Should -Match 'Списание .*INCOMPLETE: multipart conflict'
+        Update-HtmlArchive $m | Should -Be ''
+        $late.MultipartEvidence.Ambiguous | Should -BeTrue
+        $late.MultipartEvidence.Candidates.Source -join ',' | Should -Be 'flushed,pending'
+        $late.MultipartEvidence.Candidates.SctsGapSeconds -join ',' | Should -Be '2,598'
+        $late.MultipartEvidence.Candidates.OccupiedParts | Should -Be @('1','1')
+        Save-Parts | Should -BeTrue
+        Restart-Gateway
+        @($Script:PendingMessages.Values)[0].Conflict | Should -BeTrue
+    }
 
     It 'просроченное сообщение уходит недособранным, в архиве — число пришедших частей' {
         Process-MultipartMessage (New-Part 120 1 'Счет 4080. Списа') | Should -BeNullOrEmpty
@@ -1007,10 +1237,79 @@ Describe 'Cleanup-ProcessedPdus' {
         $Script:ProcessedPdus = @{ 'OLD' = '2026-10-01 12:00:00'; 'NEW' = '2026-10-10 12:00:00'; 'BAD' = 'garbage' }
         $Script:PendingMessages = @{ 'ETBANK.RU_120' = @{ LastUpdated = '2026-01-01 00:00:00' } }
         $Script:FlushedGroups = @{ 'old' = @{ FlushedAt = '2026-10-09 12:00:00' }; 'new' = @{ FlushedAt = '2026-10-11 11:00:00' } }
-        Cleanup-ProcessedPdus
+        Cleanup-ProcessedPdus @{}
         @($Script:ProcessedPdus.Keys) | Should -Be @('NEW')
         $Script:PendingMessages.ContainsKey('ETBANK.RU_120') | Should -BeTrue
         @($Script:FlushedGroups.Keys) | Should -Be @('new')
+    }
+}
+
+Describe 'Достоверность SMS-DELIVER' {
+    It 'отклоняет неправильный MTI и UDHI без тела' {
+        $one = New-TestPdu 'part'
+        Parse-PDU-Message ($one.Substring(0,2) + '05' + $one.Substring(4)) 0 | Should -BeNullOrEmpty
+        $Script:LastParseError | Should -Be 'PDU is not SMS-DELIVER'
+        $empty = New-TestPdu ''
+        Parse-PDU-Message ($empty.Substring(0,2) + '44' + $empty.Substring(4)) 0 | Should -BeNullOrEmpty
+        $Script:LastParseError | Should -Match 'UDHI set without user data'
+    }
+
+    It 'не принимает заголовок склейки неправильной длины или две ссылки' {
+        Parse-PDU-Message (New-TestPdu 'part' -udh @(0,2,38,2)) 0 | Should -BeNullOrEmpty
+        Parse-PDU-Message (New-TestPdu 'part' -udh @(8,3,38,2,1)) 0 | Should -BeNullOrEmpty
+        Parse-PDU-Message (New-TestPdu 'part' -udh @(0,3,1,2,1,0,3,2,2,1)) 0 | Should -BeNullOrEmpty
+    }
+
+    It 'отклоняет нечётную длину, лишние октеты и оборванную суррогатную пару UCS2' {
+        $half = New-TestPdu 'part' -udl 7 -cut 1
+        $extra = New-TestPdu 'part' -udl 4
+        $surrogate = (New-TestPdu 'x') -replace '0078$', 'D800'
+        foreach ($pdu in $half, $extra, $surrogate) { Parse-PDU-Message $pdu 0 | Should -BeNullOrEmpty }
+        $Script:LastParseError | Should -Be 'invalid UCS2 user data'
+    }
+
+    It 'перевод строки на стыке частей остаётся разделителем банковских полей и полей TSV' {
+        Reset-Gateway
+        $head = Parse-PDU-Message (New-TestPdu "Карта1234 Списание 1 000р`r`n" -number '900' -udh @(0,3,9,2,1)) 0
+        $tail = Parse-PDU-Message (New-TestPdu 'Баланс: 500.00р' -number '900' -udh @(0,3,9,2,2)) 1
+        $head.PhoneName = 'Sberbank'; $tail.PhoneName = 'Sberbank'
+        Process-MultipartMessage $head | Out-Null
+        $m = Process-MultipartMessage $tail
+        $m.Text | Should -Match '1 000р Баланс: 500\.00р$'
+        $tsv = Format-ArchiveLine $m
+        $tsv -split "`t" | Should -HaveCount 3
+        $tsv | Should -Not -Match '[\r\n]'
+    }
+
+    It 'сопоставляет SCTS одного момента в двух зонах, сохраняя архивное время' {
+        $east = New-TestPdu 'text'
+        $utcTime = [datetime]'2026-10-05 08:36:00Z'
+        $west = New-TestPdu 'text' -minutes (-240)
+        $west = $west.Substring(0,36) + '48' + $west.Substring(38)
+        $m1 = Parse-PDU-Message $east 0; $m2 = Parse-PDU-Message $west 0
+        (Get-MessageTime $m1).ToString('s') | Should -Be $utcTime.ToUniversalTime().ToString('s')
+        (Get-MessageTime $m1) | Should -Be (Get-MessageTime $m2)
+        (Process-SingleMessage $m1).Time | Should -Be '11:36:00'
+        $bad = $east.Substring(0,36) + 'FF' + $east.Substring(38)
+        Parse-PDU-Message $bad 0 | Should -BeNullOrEmpty
+        $Script:LastParseError | Should -Be 'invalid SCTS time zone'
+    }
+}
+
+Describe 'Смена экземпляра USB-модема' {
+    It 'ошибка проверки ветки нового экземпляра сбрасывает старый хаб' {
+        Reset-Gateway
+        $Script:ModemPortInstance = 'new'; $Script:ModemTopology = @{ PortInstance='old'; Device='old-device'; Hub='old-hub' }
+        $Script:Health.Modem = 'error'; $Script:Health.Streak = 12
+        Mock Get-ModemTopology { throw 'USB branch unavailable' }
+        Mock Set-ModemPowerPolicy { $true }
+        Mock Invoke-PnpUtil { throw 'unexpected call' }
+        Update-ActiveModem 'old' $false
+        $Script:ModemTopology | Should -BeNullOrEmpty
+        Invoke-ModemRecovery $true
+        Should -Invoke Get-ModemTopology -Times 1 -Exactly -ParameterFilter { $portInstanceId -eq 'new' }
+        Should -Invoke Set-ModemPowerPolicy -Times 1 -Exactly
+        Should -Invoke Invoke-PnpUtil -Times 0 -Exactly
     }
 }
 
@@ -1038,6 +1337,15 @@ Describe 'Split-TelegramText' {
 
 Describe 'T-Bank backfill' {
     BeforeEach { Reset-Gateway }
+
+    It 'отказывается менять выписку при открытом lock шлюза' {
+        $path = New-TestArchive 'tbank_archive.html' ''
+        $before = (Get-FileHash $path).Hash
+        $lock = Enter-DataLock
+        try { { & (Join-Path $Root 'backfill_tbank_2026-08-04.ps1') -ArchiveTxt $archivePath -HtmlPath $path } | Should -Throw }
+        finally { $lock.Dispose() }
+        (Get-FileHash $path).Hash | Should -Be $before
+    }
 
     It 'пропускает повреждённые даты и сохраняет корректную операцию' {
         $path = New-TestArchive 'tbank_archive.html' ''
@@ -1521,5 +1829,200 @@ Describe 'Обслуживание' {
         try { Invoke-Diagnose | Out-Null } finally { $lock.Dispose() }
         $script:diag | Should -Match '\[FAIL\] _sms_archive.txt :'
         $script:diag | Should -Match 'tbank_archive.html'
+    }
+}
+
+Describe 'Доставка и восстановление очередей' {
+    BeforeEach {
+        Reset-Gateway
+        $Clock.Now = [datetime]'2026-12-12 12:00:00'
+        Mock Get-Date { if ($Format) { $Clock.Now.ToString($Format) } else { $Clock.Now } }
+        $email = 'recipient@example.com'; $mail_srv = 'smtp.example.com'
+        $tg_token = 'TOKEN'; $tg_chat_id = 'CHAT'
+        $settings = @{
+            email = $email; mail_srv = $mail_srv; mail_port = 587; login = 'sender'; pass = 'SENTINEL-SMTP'
+            telegram_bot_token = $tg_token; telegram_chat_id = $tg_chat_id; modemFriendlyName = 'modem'
+        }
+    }
+    AfterEach { Remove-Item -LiteralPath $configPath -Force -ErrorAction SilentlyContinue }
+
+    It 'проверяет форму состояния, использует .bak и сохраняет пригодные основной файл и копию' {
+        Process-MultipartMessage (New-Part 120 1 'part') | Should -BeNullOrEmpty
+        $Script:Notifications.Add((New-NotificationJob 'example' @((New-Sms 'example' 'two'))))
+        $Script:Notifications.Add((New-NotificationJob 'example' @((New-Sms 'example' 'three'))))
+        Save-Parts | Should -BeTrue
+        Save-Parts | Should -BeTrue
+        $workingBackup = [IO.File]::ReadAllText("$pendingPath.bak")
+        $invalid = $workingBackup -replace '(?s)"ReceivedParts"\s*:\s*\{[^}]*\}', '"ReceivedParts": ["part"]'
+        $invalid | Should -Not -BeExactly $workingBackup
+        [IO.File]::WriteAllText($pendingPath, $invalid)
+        Load-Parts | Should -BeTrue
+        $Script:Marks.StateRecovery | Should -Match 'предыдущая'
+        $Script:Notifications.Count | Should -Be 2
+        Save-Parts | Should -BeTrue
+        [IO.File]::ReadAllText("$pendingPath.bak") | Should -BeExactly $workingBackup
+        (Read-GatewayStateFile $pendingPath).Notifications.Count | Should -Be 2
+        [IO.File]::WriteAllText($pendingPath, '{}')
+        Load-Parts | Should -BeTrue
+        $Script:Notifications.Count | Should -Be 2
+    }
+
+    It 'неудачная копия повреждённого файла не мешает чтению резервного состояния' {
+        Add-OutboxMessage (New-Sms 'example' 'kept on backup')
+        Save-Parts | Should -BeTrue
+        Save-Parts | Should -BeTrue
+        [IO.File]::WriteAllText($pendingPath, '{}')
+        Mock Copy-Item { throw 'disk unavailable' }
+        Load-Parts | Should -BeTrue
+        $Script:Outbox[0].Text | Should -Be 'kept on backup'
+        $Script:StateLoadBlocked | Should -BeTrue
+        (Get-ProblemCategories $Clock.Now).state -join ' ' | Should -Match 'сохранение остановлено'
+        Save-Parts | Should -BeFalse
+        [IO.File]::ReadAllText($pendingPath) | Should -BeExactly '{}'
+    }
+
+    It 'таймауты SMTP и Telegram ограничены оставшимся временем' {
+        $job = New-NotificationJob 'example' @((New-Sms 'example' 'one'))
+        $Script:Notifications.Add($job)
+        Mock Send-SmsEmail { $timeoutMs | Should -Be 1800; $Clock.Now = $Clock.Now.AddMilliseconds(600); $true }
+        Mock Send-TelegramChunk { $timeoutSec | Should -Be 1; $true }
+        Send-Notifications $Clock.Now.AddMilliseconds(1800) | Should -BeTrue
+        Should -Invoke Send-SmsEmail -Times 1 -Exactly
+        Should -Invoke Send-TelegramChunk -Times 1 -Exactly
+    }
+
+    It 'не печатает пароль, токен и исходные данные при повреждении JSON' {
+        foreach ($entry in @(
+            @{ Path=$configPath; Marker='SENTINEL-CONFIG' }
+            @{ Path=$pendingPath; Marker='SENTINEL-QUEUE' }
+            @{ Path=$statusPath; Marker='SENTINEL-STATUS' }
+        )) { [IO.File]::WriteAllText($entry.Path, ('{"secret":"' + $entry.Marker + '",')) }
+        Mock Write-Host { $script:diag += "$Object`n" }
+        $script:diag = ''
+        (Invoke-Diagnose) | Should -Be 1
+        Load-Parts | Should -BeFalse
+        $script:diag | Should -Not -Match 'SENTINEL-'
+        (Read-TextFile $logPath) | Should -Not -Match 'SENTINEL-'
+        Get-ChildItem (Split-Path $pendingPath) -Filter 'parts.json.unreadable-*' | Should -HaveCount 1
+    }
+
+    It 'одинаково читает правила с кириллицей: UTF-8 BOM=<bom>' -ForEach @(@{bom=$true}, @{bom=$false}) {
+        $settings.notification_rules = @(@{ sender='example'; text_pattern='^Код'; ttl_seconds=120; priority=20 })
+        [IO.File]::WriteAllText($configPath, ($settings | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($bom))
+        $script:config = Read-GatewayConfig
+        (Get-NotificationPolicy (New-Sms 'example' 'Код 777')).Priority | Should -Be 20
+    }
+
+    It 'оставляет SMS для доставки при потере каналов и поддерживает явный archive_only' {
+        $email = $null; $mail_srv = $null; $tg_token = $null
+        Add-OutboxMessage (New-Sms 'example' 'pending text')
+        Invoke-Delivery $Clock.Now.AddSeconds(60)
+        Restart-Gateway
+        $Script:Outbox.Count | Should -Be 1
+        $Script:Outbox[0].Queued | Should -BeFalse
+        (Get-ProblemCategories $Clock.Now).notifications -join ' ' | Should -Match 'нет настроенного канала'
+        [IO.File]::WriteAllText($configPath, '{"modemFriendlyName":"modem"}')
+        { Read-GatewayConfig } | Should -Throw '*configure SMTP or Telegram*'
+        [IO.File]::WriteAllText($configPath, '{"modemFriendlyName":"modem","archive_only":true}')
+        $script:config = Read-GatewayConfig
+        Invoke-Delivery $Clock.Now.AddSeconds(60)
+        $Script:Outbox.Count | Should -Be 0
+        $Script:Notifications.Count | Should -Be 0
+    }
+
+    It 'таймаут правила не блокирует соседние SMS, а очередь фиксируется до отправки' {
+        $script:config = @{ notification_rules = @(@{ sender='example'; text_pattern='^(x+)+$'; ttl_seconds=30; priority=10 }) }
+        $tg_token = $null
+        foreach ($n in 1..3) {
+            $message = New-Sms 'example' 'body' "2026.12.12 11:58:0$n"
+            $message.EventId = "evt-$n"
+            if ($n -eq 2) { $message.Text = ('x' * 2000) + '!' }
+            Add-OutboxMessage $message
+        }
+        Save-Parts | Should -BeTrue
+        Mock Send-SmsEmail {
+            @($messages).Count | Should -Be 3
+            $saved = Read-GatewayStateFile $pendingPath
+            $saved.Outbox.Count | Should -Be 0
+            (Get-DeliveryEvidence @{EventId='evt-1'} $saved).Email.Outcome | Should -Be 'unknown'
+            $true
+        }
+        Mock Save-Parts { $false }
+        Invoke-Delivery $Clock.Now.AddSeconds(60)
+        Should -Invoke Send-SmsEmail -Times 0 -Exactly
+        $Script:Outbox.Count | Should -Be 3
+        @($Script:Outbox | Where-Object Queued).Count | Should -Be 0
+        Mock Save-Parts { Write-FileAtomic $pendingPath (Export-State) ([Text.UTF8Encoding]::new($true)); $true }
+        Invoke-Delivery $Clock.Now.AddSeconds(60)
+        Should -Invoke Send-SmsEmail -Times 1 -Exactly
+        $saved = Read-GatewayStateFile $pendingPath
+        foreach ($n in 1..3) {
+            $receipt = Get-DeliveryEvidence @{EventId="evt-$n"} $saved
+            $receipt.Email.Outcome | Should -Be 'confirmed'
+            $receipt.Email.ConfirmedAtUtc | Should -Match 'Z$'
+            ($receipt | ConvertTo-Json -Depth 5) | Should -Not -Match 'body|example\.com'
+        }
+        $saved.NotificationHistory.Count | Should -Be 1
+    }
+
+    It 'предпросмотр и выборочный повтор исключают отклонённые, доставленные и просроченные каналы' {
+        [IO.File]::WriteAllText($configPath, ($settings | ConvertTo-Json))
+        foreach ($n in 'declined', 'fresh', 'expired') {
+            $message = New-Sms 'example' 'SENTINEL-TEXT'
+            $job = New-NotificationJob 'example' @($message)
+            $job.Id = $n; $job.Email.State = 'failed'
+            if ($n -eq 'declined') {
+                $job.Created = '2026-11-02 11:12:13'; $job.Telegram.State = 'sent'
+            } elseif ($n -eq 'expired') {
+                $job.Email.State = 'expired'; $job.Telegram.State = 'sent'
+            } else {
+                $job.Telegram.State = 'partial'
+                $job.Telegram.Chunks = @(@{Text='first'; Sent=$true}, @{Text='second'; Sent=$false})
+            }
+            $Script:FailedNotifications.Add($job)
+        }
+        Save-Parts | Should -BeTrue
+        $before = [IO.File]::ReadAllText($pendingPath)
+        $preview = Get-RetryPreview @('declined', 'fresh', 'expired', 'missing') @('Email', 'Telegram')
+        $preview.Email | Should -Be 1
+        $preview.TelegramChunks | Should -Be 1
+        $preview.MissingJobIds | Should -Be 'missing'
+        @($preview.Jobs | Where-Object JobId -eq declined | Where-Object Channel -eq Email).Reason | Should -Be 'declined'
+        @($preview.Jobs | Where-Object JobId -eq expired | Where-Object Channel -eq Email).Reason | Should -Be 'expired'
+        ($preview | ConvertTo-Json -Depth 6) | Should -Not -Match 'SENTINEL|example\.com'
+        [IO.File]::ReadAllText($pendingPath) | Should -BeExactly $before
+        Restart-Gateway
+        [IO.File]::WriteAllText($retryFlagPath, '{"JobIds":["declined","fresh","expired"],"Channels":["Email"]}')
+        Invoke-RetryRequest
+        $Script:Notifications.Count | Should -Be 1
+        $Script:Notifications[0].Id | Should -Be 'fresh'
+        $Script:Notifications[0].Email.State | Should -Be 'pending'
+        $Script:Notifications[0].Telegram.State | Should -Be 'partial'
+        ($Script:FailedNotifications | Where-Object Id -eq declined).Email.State | Should -Be 'declined'
+    }
+
+    It 'показывает пропавший модем и отклоняет будущий timestamp при совпадении версии' {
+        [IO.File]::WriteAllText($configPath, ($settings | ConvertTo-Json))
+        foreach ($bank in $Script:BankArchives.Keys) { New-TestArchive $Script:BankArchives[$bank].File '' | Out-Null }
+        $status = @{
+            Version = Get-ScriptVersion (Join-Path $Root 'sms.ps1')
+            UpdatedUtc = $Clock.Now.ToUniversalTime().ToString('o')
+            Modem = @{State='missing'; LastOkAt='2026-12-12 11:00:00'}
+        }
+        [IO.File]::WriteAllText($statusPath, ($status | ConvertTo-Json))
+        Mock Write-Host { $script:diag += "$Object`n" }
+        $script:diag = ''
+        (Invoke-Diagnose) | Should -Be 1
+        $script:diag | Should -Match '\[OK  \] running status: fresh'
+        $script:diag | Should -Match '\[FAIL\] modem: missing'
+        $status.UpdatedUtc = $Clock.Now.ToUniversalTime().AddDays(1).ToString('o')
+        [IO.File]::WriteAllText($statusPath, ($status | ConvertTo-Json))
+        $script:diag = ''
+        (Invoke-Diagnose) | Should -Be 1
+        $script:diag | Should -Match 'UpdatedUtc is in the future'
+        $Script:Health.Streak = 150
+        $Script:Health.LastOkAt = '2026-12-12 11:00:00'
+        $Script:Health.Modem = 'missing'
+        (Get-ProblemCategories $Clock.Now).modem -join ' ' | Should -Match 'нет успешного опроса'
     }
 }

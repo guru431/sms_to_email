@@ -16,8 +16,8 @@ SMS-шлюз для Windows: USB-модем HUAWEI E173 (AT-команды, PDU)
 
 1. `AT+CMGL` — список SMS на SIM; heartbeat `check/_sms_work.txt` обновляется только на полный
    ответ с финальным OK.
-2. Разбор PDU и склейка частей; прочитанное — в `check/parts.json` (очередь `Outbox`), сырой PDU —
-   в `log/_pdu_journal.txt`.
+2. Разбор PDU и склейка частей. Очередь хранится в локальном `check/parts.json`, сырой PDU —
+   в `log/_pdu_journal.txt`. При недоступном журнале сырой PDU остаётся в состоянии до повтора записи.
 3. Только после записи `parts.json` — `AT+CMGD` (удаление с SIM).
 4. Из очереди: `archive/_sms_archive.txt`, HTML-выписка банка, письмо и Telegram (с повторами).
 5. `check/status.json` и `archive/status.html` — состояние всего пути; мониторинг читает оттуда

@@ -1,6 +1,11 @@
 # SMTP + Telegram-токен; образец — config.example.json
 config.json
 
+# Live gateway state and recovery copies can contain SMS text and delivery metadata.
+/check/parts.json
+/check/parts.json.*
+/check/gateway.lock
+
 # Бинарники не храним: Microsoft.Exchange.WebServices.dll и установщики
 # драйвера модема лежат рядом со скриптом на машине шлюза
 *.dll

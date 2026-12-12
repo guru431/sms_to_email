@@ -1,0 +1,174 @@
+﻿BeforeAll {
+    $root = Join-Path $TestDrive 'ledger'
+    foreach ($directory in 'archive', 'check') {
+        New-Item -ItemType Directory -Path (Join-Path $root $directory) -Force | Out-Null
+    }
+    . (Join-Path $PSScriptRoot '..\sms.ps1') -DataRoot $root
+
+    function Reset-Gateway {
+        Remove-Item -LiteralPath $archivePath -ErrorAction SilentlyContinue
+    }
+
+    function New-TestArchive {
+        param([string]$file)
+        $path = Join-Path $archiveDir $file
+        $page = '<html><body><table><tbody></tbody></table><div class="footer">Операций: 0 &nbsp;|&nbsp; Неизвестных: 0</div></body></html>'
+        [IO.File]::WriteAllText($path, $page)
+        return $path
+    }
+
+    function New-Sms {
+        param([string]$bank, [string]$text, [string]$dt = '2026.10.05 11:36:00')
+        $date, $time = $dt -split ' '
+        return @{ PhoneName = $bank; Text = $text; Date = $date; Time = $time }
+    }
+}
+
+Describe 'Контракт банковских форматов со CRM' {
+    BeforeAll {
+        $contractPath = Join-Path $PSScriptRoot 'fixtures\bank-sms-contract.json'
+        $contract = Get-Content -LiteralPath $contractPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $cases = @($contract.cases)
+    }
+
+    It 'шлюз разбирает каждый формат так, как записано' {
+        $bad = foreach ($c in $cases) {
+            $r = ConvertFrom-BankSms $c.bank $c.text
+            $want = $c.gateway
+            if ($c.gateway_classification) {
+                $classification = if (Test-FinancialText $c.text) { 'unknown-format' } else { 'non-financial' }
+                if ($classification -ne $c.gateway_classification) { "$($c.id): $classification <> $($c.gateway_classification)" }
+            }
+            if ($null -eq $want) {
+                if ($r) { "$($c.id): ждали `$null, получили $($r.Css)" }
+                continue
+            }
+            if (-not $r) { "$($c.id): не разобрано"; continue }
+            $num = { param($v) if ($null -eq $v) { '-' } else { ([double]$v).ToString([Globalization.CultureInfo]::InvariantCulture) } }
+            $got = "$($r.Css)|$(& $num $r.Amount)|$(& $num $r.Bal)|$($r.Comment)"
+            $exp = "$($want.css)|$(& $num $want.amount)|$(& $num $want.balance)|$($want.comment)"
+            if ($got -cne $exp) { "$($c.id): $got <> $exp" }
+        }
+        @($bad) | Should -BeNullOrEmpty
+    }
+
+    It 'проводит общие последовательности и сохраняет остатки при повторной сверке' {
+        foreach ($s in $contract.sequences) {
+            Reset-Gateway
+            $path = New-TestArchive $s.file
+            $toRestore = @{}
+            foreach ($event in $s.events) {
+                $m = New-Sms $s.bank $event.text $event.dt
+                $m.EventId = $event.id
+                Write-ArchiveFile $m | Should -BeTrue
+                if ($event.restore) { $toRestore[$event.id] = $m; continue }
+                if ($toRestore.ContainsKey($event.id)) { continue }
+                [void](Update-HtmlArchive $m)
+            }
+            $records = Read-ArchiveRecords
+            $records.Count | Should -Be $s.tsv.Count -Because $s.id
+            for ($i = 0; $i -lt $s.tsv.Count; $i++) { $records[$i].Text | Should -BeExactly $s.events[$s.tsv[$i]].text }
+            if ($s.bank -eq 'IP-Business') {
+                $entries = @(foreach ($event in $s.events) {
+                    $entry = New-HtmlEntry (ConvertFrom-BankSms $s.bank $event.text) $event.dt $true
+                    $entry.EventId = $event.id
+                    $entry
+                })
+                [array]::Reverse($entries)
+                $repaired = Repair-HtmlTable (Read-TextFile $path) $true $entries
+                $repaired.Stats.Ambiguous | Should -Be 0
+                $repaired.Stats.Added | Should -Be 1
+                $repaired = Repair-HtmlTable $repaired.Html $true $entries
+                $repaired.Changes.Count | Should -Be 0
+                [IO.File]::WriteAllText($path, $repaired.Html)
+            }
+            Invoke-RebuildHtml $s.bank $true $true | Should -Be 0
+            $page = Read-TextFile $path
+            $rows = @(Get-HtmlRows $page)
+            $rows.Count | Should -Be $s.html.Count -Because $s.id
+            for ($i = 0; $i -lt $rows.Count; $i++) {
+                $got = $rows[$i]; $want = $s.html[$i]
+                $got.Dt | Should -Be $want.dt
+                $got.EventId | Should -Be ([string]$want.id)
+                $got.Css | Should -Be $want.kind
+                $got.Bal | Should -Be $want.balance
+                ([double]$got.Inc + [double]$got.Exp) | Should -Be ([double]$want.amount)
+                (Get-NormalizedComment $got.Comment) | Should -BeExactly $want.comment
+            }
+            (Repair-HtmlTable $page ($s.bank -eq 'IP-Business')).Changes.Count | Should -Be 0
+        }
+    }
+
+}
+
+Describe 'Сверка строк выписки и сохранение исходника' {
+    It 'резервирует точную строку до слабой пары в обоих порядках' {
+        $a = New-HtmlEntry @{ Css='credit'; Amount=100; Bal=200; Comment='A' } '2026.10.05 11:00:00' $false
+        $b = New-HtmlEntry @{ Css='credit'; Amount=100; Bal=300; Comment='B' } '2026.10.05 11:01:00' $false
+        $existing = '<tbody>' + (New-HtmlRow 'credit' $b.Dt $b.Bal 100 0 'B' 'oldId') + '</tbody>'
+        foreach ($entries in @(@($a, $b), @($b, $a))) {
+            $r = Repair-HtmlTable $existing $false $entries 3>$null
+            $r.Stats.Added | Should -Be 1
+            $r.Stats.Corrected | Should -Be 0
+            $r.Html | Should -Match '>200.00</td><td>A</td>'
+            $r.Html | Should -Match '(?s)sms-event:oldId.*>300.00</td><td>B</td>'
+        }
+    }
+
+    It 'резервирует точный остаток двух операций одного контрагента в одну секунду' {
+        $a = New-HtmlEntry @{ Css='credit'; Amount=100; Bal=200; Comment='A' } '2026.10.05 11:00:00' $false
+        $b = New-HtmlEntry @{ Css='credit'; Amount=100; Bal=300; Comment='A' } $a.Dt $false
+        $existing = '<tbody>' + (New-HtmlRow 'credit' $b.Dt 300 100 0 'A' 'oldId') + '</tbody>'
+        foreach ($entries in @(@($a, $b), @($b, $a))) {
+            $r = Repair-HtmlTable $existing $false $entries 3>$null
+            $r.Stats.Added | Should -Be 1
+            $r.Stats.Corrected | Should -Be 0
+            $r.Html | Should -Match '(?s)sms-event:oldId.*>300.00</td><td>A</td>'
+        }
+    }
+
+    It 'не удваивает операцию с известным остатком при разных хэшах' {
+        $path = New-TestArchive 'sberbank_archive.html'
+        $m = New-Sms 'Sberbank' 'Зачисление 100р Баланс: 300р'
+        $m.EventId = 'variant1'; Update-HtmlArchive $m | Should -Be 'operation'
+        $m.EventId = 'variant2'; Update-HtmlArchive $m | Should -Be 'duplicate'
+        $rows = @(Get-HtmlRows (Read-TextFile $path))
+        $rows.Count | Should -Be 1
+        $rows[0].EventId | Should -Be 'variant1'
+    }
+
+    It 'сопоставляет нормализованные пробелы и сущности не меняя остаток' {
+        $debit = New-HtmlEntry @{Css='debit'; Amount=100; Comment='Списание: ООО A & B'} '2026.10.05 11:01:00' $true
+        $page = '<tbody>' + (New-HtmlRow 'snapshot' '2026.10.05 11:00:00' 500 0 0 'anchor') +
+            (New-HtmlRow 'debit' $debit.Dt 400 0 100 'Списание: ООО A&nbsp;  &amp; B') + '</tbody>'
+        $r = Repair-HtmlTable $page $true @($debit) 3>$null
+        $r.Stats.Added | Should -Be 0
+        $r.Changes.Count | Should -Be 0
+    }
+
+    It 'обновляет счётчики только после таблицы' {
+        $html = '<table><tbody><tr><td>ООО Операций: 10</td></tr></tbody></table><div class="footer">Операций: 10 &nbsp;|&nbsp; Неизвестных: 2</div>'
+        $out = Update-FooterCounters $html 1 -1
+        $out | Should -Match 'ООО Операций: 10</td>'
+        (Get-FooterCounters $out).Operations | Should -Be 11
+        (Get-FooterCounters $out).Unknown | Should -Be 1
+    }
+
+    It 'прерывает замену если резервная копия недоступна' {
+        Reset-Gateway
+        $path = New-TestArchive 'sberbank_archive.html'
+        $m = New-Sms 'Sberbank' 'Зачисление 100р Баланс: 300р'
+        Write-ArchiveFile $m | Should -BeTrue
+        Mock Get-Date { '20261212-170000' } -ParameterFilter { $Format -eq 'yyyyMMdd-HHmmss' }
+        Mock New-ShortId { 'readonly' }
+        $backup = "$path.bak-20261212-170000-readonly"
+        [IO.File]::WriteAllText($backup, 'sentinel')
+        [IO.File]::SetAttributes($backup, [IO.FileAttributes]::ReadOnly)
+        $before = (Get-FileHash $path).Hash
+        try {
+            Invoke-RebuildHtml 'Sberbank' $true $true | Should -Be 1
+            (Get-FileHash $path).Hash | Should -Be $before
+            [IO.File]::ReadAllText($backup) | Should -BeExactly 'sentinel'
+        } finally { [IO.File]::SetAttributes($backup, [IO.FileAttributes]::Normal) }
+    }
+}
