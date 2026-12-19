@@ -668,8 +668,11 @@ Describe 'Decode-7BitGSM' {
 }
 
 Describe 'Parse-PDU-Message' {
-    It 'буквенный отправитель, 7 бит' {
+    It 'буквенный отправитель, 7 бит (тип адреса <addressType>)' -ForEach @(
+        @{ addressType = 'D0' }, @{ addressType = 'D3' }, @{ addressType = 'D8' }
+    ) {
         $pdu = '07912120550521F30412D0C196B03E4FBBCBF3390000621020112233004DD0F79C5E87A7D96F50AC0683C15C3018683E4697E920150C068B81DE74D0F3F904898AD86013CA2C8A40F331BA4C07A9603098CC057ACEE961FA7B0D92DD6030980B0603'
+        $pdu = $pdu.Substring(0, 20) + $addressType + $pdu.Substring(22)
         $m = Parse-PDU-Message $pdu 7
         $m.Phone       | Should -Be 'A-Business'
         $m.PhoneName   | Should -Be 'Alfa-Bank'
@@ -1347,14 +1350,16 @@ Describe 'T-Bank backfill' {
         (Get-FileHash $path).Hash | Should -Be $before
     }
 
-    It 'пропускает повреждённые даты и сохраняет корректную операцию' {
+    It 'пропускает повреждённые даты и сохраняет корректную операцию (<encoding>)' -ForEach @(
+        @{ encoding = 'UTF8' }, @{ encoding = 'Unicode' }
+    ) {
         $path = New-TestArchive 'tbank_archive.html' ''
         $text = 'Снятие, карта *0000. 50 RUB. Банкомат Т-Банка. Доступно 100 RUB'
         $lines = @('', 'bad', '2026.02.30 12:00:00', '2026.08.04 25:00:00',
                    '2026.08.04', '2026.08.04 12:00:00') | ForEach-Object {
             '"' + $_ + '"' + "`t" + '"T-Bank"' + "`t" + '"' + $text + '"'
         }
-        [IO.File]::WriteAllLines($archivePath, [string[]]$lines, [Text.Encoding]::UTF8)
+        [IO.File]::WriteAllLines($archivePath, [string[]]$lines, [Text.Encoding]::$encoding)
 
         & (Join-Path $Root 'backfill_tbank_2026-08-04.ps1') -ArchiveTxt $archivePath -HtmlPath $path
 
@@ -1364,6 +1369,18 @@ Describe 'T-Bank backfill' {
         $rows[0].Expense | Should -Be '50.00'
         $rows[0].Balance | Should -Be '100.00'
         [IO.File]::ReadAllLines($archivePath).Count | Should -Be 6
+    }
+
+    It 'оставляет выписку побайтно неизменной без восстанавливаемых операций (<sender>)' -ForEach @(
+        @{ sender = 'OtherBank' }, @{ sender = 'T-Bank' }
+    ) {
+        $path = New-TestArchive 'tbank_archive.html' ''
+        $before = (Get-FileHash $path).Hash
+        [IO.File]::WriteAllText($archivePath, ('"2026.08.04 12:00:00"' + "`t`"$sender`"`t`"Уведомление`""), [Text.Encoding]::Unicode)
+
+        { & (Join-Path $Root 'backfill_tbank_2026-08-04.ps1') -ArchiveTxt $archivePath -HtmlPath $path } |
+            Should -Throw -ExpectedMessage '*no T-Bank statement rows generated*'
+        (Get-FileHash $path).Hash | Should -Be $before
     }
 }
 
@@ -1963,6 +1980,15 @@ Describe 'Доставка и восстановление очередей' {
             ($receipt | ConvertTo-Json -Depth 5) | Should -Not -Match 'body|example\.com'
         }
         $saved.NotificationHistory.Count | Should -Be 1
+    }
+
+    It 'предпросмотр сообщает причину отказа для каждого повреждённого файла состояния' {
+        [IO.File]::WriteAllText("$pendingPath.bak", '{"payload":"private SMS text"')
+        { Get-RetryPreview @() @() } | Should -Throw -ExpectedMessage '*parts.json.bak: invalid JSON object*'
+
+        [IO.File]::WriteAllText($pendingPath, '{}')
+        { Get-RetryPreview @() @() } |
+            Should -Throw -ExpectedMessage '*parts.json: invalid gateway state; parts.json.bak: invalid JSON object'
     }
 
     It 'предпросмотр и выборочный повтор исключают отклонённые, доставленные и просроченные каналы' {

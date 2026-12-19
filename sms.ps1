@@ -2125,12 +2125,19 @@ function Get-RetryPlan {
 function Get-RetryPreview {
     param([string[]]$ids, [string[]]$channels)
     $state = $null
-    $readError = $null
+    $readErrors = @()
     foreach ($path in $pendingPath, "$pendingPath.bak") {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-        try { $state = Read-GatewayStateFile $path; break } catch { $readError = $_ }
+        try {
+            $state = Read-GatewayStateFile $path
+            break
+        } catch {
+            $readErrors += $_.Exception.Message
+        }
     }
-    if (-not $state -and $readError) { throw 'cannot read saved notification state' }
+    if (-not $state -and $readErrors.Count) {
+        throw "cannot read saved notification state: $($readErrors -join '; ')"
+    }
     $settings = if (Test-Path -LiteralPath $configPath -PathType Leaf) { Read-GatewayJsonFile $configPath } else { @{} }
     $available = Get-NotificationChannels $settings
     $plan = @(Get-RetryPlan $state.FailedNotifications $ids $channels $available)

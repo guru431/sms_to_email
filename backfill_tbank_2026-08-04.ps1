@@ -60,6 +60,9 @@ try {
     }
 
     $html = Read-TextFile $workHtml
+    $statementRows = [regex]::Matches($html, '<tr class="(\w+)">')
+    if ($statementRows.Count -eq 0) { throw "Backfill stopped: no T-Bank statement rows generated from $ArchiveTxt" }
+
     # Align statement rows and add the historical backfill timestamp to the footer.
     $html = [regex]::Replace($html, '(?m)^\s+(<tr class=")', '      $1')
     $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm'
@@ -67,7 +70,7 @@ try {
                            "`$1`n    &nbsp;|&nbsp; Создано: $stamp"
     Write-FileAtomic $HtmlPath $html ([Text.UTF8Encoding]::new($true))
 
-    $rows = ([regex]::Matches($html, '<tr class="(\w+)">') | Group-Object { $_.Groups[1].Value } |
+    $rows = ($statementRows | Group-Object { $_.Groups[1].Value } |
              ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
     "строк в архиве: $rows"
     "итоговый остаток: $(Get-LastHtmlBalance $html)"
