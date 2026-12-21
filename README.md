@@ -144,3 +144,7 @@ Invoke-Pester -Path tests -CI
 | [Maintenance guide](docs/maintenance.md) (Russian) | Selective replay, notification retries, rule testing and recovery |
 | [Bank SMS contract](tests/fixtures/bank-sms-contract.json) | Examples with expected gateway and CRM results |
 | [Gateway internals](docs/gateway.md) | Read before changing intake, delivery, file formats or tests |
+
+## Contributors
+
+[Codex](https://github.com/codex) and [Claude](https://github.com/claude) assist with this project.
