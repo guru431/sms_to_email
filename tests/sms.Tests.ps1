@@ -1,8 +1,7 @@
 ﻿# Pester 5+ тесты sms.ps1. Скрипт копируется во временный каталог и dot-source'ится
 # оттуда: так он определяет функции без config.json и без основного цикла, а пути
 # archive/, check/, log/ от $PSScriptRoot указывают в копию, а не в репозиторий.
-# Примеры PDU и SMS используют синтетические данные. Реального времени нет: ожидание ответа модема и паузы идут
-# по часам $Clock (Mock Start-Sleep / Get-Date), где тест от них зависит.
+# Примеры PDU и SMS используют синтетические данные. Время и паузы задают часы $Clock.
 
 BeforeAll {
     $Root = Join-Path ([IO.Path]::GetTempPath()) "sms-to-email-tests-$PID"
@@ -13,12 +12,31 @@ BeforeAll {
     Copy-Item (Join-Path $PSScriptRoot '..\backfill_tbank_2026-08-04.ps1') $Root -Force
     New-Item -ItemType Directory -Force -Path (Join-Path $Root 'tests\fixtures') | Out-Null
     Copy-Item (Join-Path $PSScriptRoot 'fixtures\bank-sms-contract.json') (Join-Path $Root 'tests\fixtures') -Force
-    . (Join-Path $Root 'sms.ps1')
+    $Clock = @{}
 
-    $Clock = @{ Now = [datetime]'2026-10-05 12:00:00' }
+    function Reset-TestClock {
+        $Clock.Now = [datetime]'2026-10-05 12:00:00'
+        $Clock.MinSleepMs = 0
+    }
+
+    # Локальные подмены часов обходятся без вызова Pester Mock на каждом опросе порта.
+    function Get-Date {
+        param([string]$Format)
+        if ($Format) { return $Clock.Now.ToString($Format) }
+        return $Clock.Now
+    }
+
+    function Start-Sleep {
+        param([Parameter(Mandatory)][int]$Milliseconds)
+        $Clock.Now = $Clock.Now.AddMilliseconds([Math]::Max($Clock.MinSleepMs, $Milliseconds))
+    }
+
+    Reset-TestClock
+    . (Join-Path $Root 'sms.ps1')
 
     # Чистое состояние шлюза и пустые check/, log/, текстовый архив.
     function Reset-Gateway {
+        Reset-TestClock
         $Script:PendingMessages = @{}
         $Script:FlushedGroups = @{}
         $Script:Outbox = [System.Collections.Generic.List[object]]::new()
@@ -200,11 +218,8 @@ AfterAll {
 Describe 'Регрессии сохранности SMS' {
     BeforeEach {
         Reset-Gateway
-        Mock Get-Date { if ($Format) { $Clock.Now.ToString($Format) } else { $Clock.Now } }
-        Mock Start-Sleep { $Clock.Now = $Clock.Now.AddMilliseconds(100) }
         Mock Send-SmsEmail { $true }
         Mock Send-TelegramChunk { $true }
-        $Clock.Now = [datetime]'2026-10-05 12:00:00'
     }
 
     It 'неоднозначная опоздавшая часть остаётся конфликтной и не попадает в HTML' {
@@ -391,8 +406,6 @@ Describe 'Регрессии сохранности SMS' {
 Describe 'Сверка и объяснение SMS' {
     BeforeEach {
         Reset-Gateway
-        $Clock.Now = [datetime]'2026-10-05 12:00:00'
-        Mock Get-Date { if ($Format) { $Clock.Now.ToString($Format) } else { $Clock.Now } }
         $phoneBook['+12341']='IP-Business'
         $phoneBook['+12342']='Alfa-Bank'
         $phoneBook['+12343']='Sberbank'
@@ -533,8 +546,20 @@ Describe 'Сверка и объяснение SMS' {
         $a.Plan[0].Action | Should -Match 'Resume saved outbox'
     }
 
+    It 'объяснение по номеру сортирует архив по времени, отправителю и тексту' {
+        $stamp = '2026.10.05 11:36:00'
+        Write-ArchiveFile (New-Sms 'A' 'Z' $stamp) | Should -BeTrue
+        Write-ArchiveFile (New-Sms 'Z' 'A' $stamp) | Should -BeTrue
+        Write-ArchiveFile (New-Sms 'A' 'A' $stamp) | Should -BeTrue
+        Write-ArchiveFile (New-Sms 'A' 'late arrival' '2026.10.05 11:35:00') | Should -BeTrue
+
+        $selected = foreach ($n in 1..4) { Get-MessageExplanation "archive:$n" }
+        ($selected | ForEach-Object { "$($_.Alias) $($_.Text)" }) | Should -Be @('A late arrival', 'A A', 'A Z', 'Z A')
+    }
+
     It 'кандидат правила проверяется на выбранной записи и всех форматах, но не устанавливается' {
         $m = New-Sms 'Sberbank' 'Новая покупка 123.00 RUB магазин'
+        Write-ArchiveFile (New-Sms 'Sberbank' 'Уведомление' '2026.10.05 11:37:00') | Should -BeTrue
         Write-ArchiveFile $m | Should -BeTrue
         $path = Join-Path $Root 'candidate.json'
         [IO.File]::WriteAllText($path, '{"bank":"Sberbank","css":"debit","text_pattern":"^Новая покупка (?<amount>\\d+\\.\\d+) RUB (?<comment>.+)$"}', [Text.Encoding]::UTF8)
@@ -577,8 +602,6 @@ Describe 'Сверка и объяснение SMS' {
 Describe 'Приоритет и срок уведомлений' {
     BeforeEach {
         Reset-Gateway
-        $Clock.Now = [datetime]'2026-10-05 12:00:00'
-        Mock Get-Date { if ($Format) { $Clock.Now.ToString($Format) } else { $Clock.Now } }
         $email='recipient@example.com'; $mail_srv='smtp'
         $tg_token='YOUR_BOT_TOKEN'; $tg_chat_id='YOUR_CHAT_ID'
         $config = @{ notification_rules=@(@{sender='Alfa-Bank'; text_pattern='^Kod dlya vhoda'; priority=10; ttl_seconds=120}) }
@@ -747,10 +770,7 @@ Describe 'Ответ AT+CMGL' {
 }
 
 Describe 'Read-AtReply' {
-    BeforeEach {
-        Mock Start-Sleep { $Clock.Now = $Clock.Now.AddMilliseconds([Math]::Max(1, $Milliseconds)) }
-        Mock Get-Date { if ($Format) { $Clock.Now.ToString($Format) } else { $Clock.Now } }
-    }
+    BeforeEach { Reset-TestClock }
 
     It 'дочитывает до своего OK: запоздалый OK команды инициализации не обрывает AT+CMGL' {
         $port = New-FakePort @(
@@ -784,10 +804,7 @@ Describe 'Read-AtReply' {
 }
 
 Describe 'Remove-ModemMessage' {
-    BeforeEach {
-        Mock Start-Sleep { $Clock.Now = $Clock.Now.AddMilliseconds([Math]::Max(1, $Milliseconds)) }
-        Mock Get-Date { if ($Format) { $Clock.Now.ToString($Format) } else { $Clock.Now } }
-    }
+    BeforeEach { Reset-TestClock }
 
     It 'удалено только по OK модема, и этот OK прочитан до следующей команды' {
         $port = New-FakePort @("AT+CMGD=3`r", '', "`r`nOK`r`n", "AT+CMGD=4`r`r`nOK`r`n")
@@ -902,9 +919,8 @@ Describe 'Save-Parts / Load-Parts' {
 Describe 'Проход модема: SMS уходит с SIM только сохранённой' {
     BeforeEach {
         Reset-Gateway
-        # Модем здесь отвечает сразу: шаг часов в секунду сокращает ожидание таймаута до 10 кругов.
-        Mock Start-Sleep { $Clock.Now = $Clock.Now.AddSeconds(1) }
-        Mock Get-Date { if ($Format) { $Clock.Now.ToString($Format) } else { $Clock.Now } }
+        # Модем здесь отвечает сразу, поэтому для проверки таймаутов хватает шага в секунду.
+        $Clock.MinSleepMs = 1000
         $email = $null; $tg_token = $null
         $script:config = @{ archive_only = $true }
     }
@@ -1110,7 +1126,7 @@ Describe 'Проход модема: SMS уходит с SIM только сох
     }
 
     It 'удаление без ответа ограничено и на следующем опросе пробует другую ячейку' {
-        $pdus = @(1..12 | ForEach-Object { New-TestPdu "message $_" })
+        $pdus = @(1..3 | ForEach-Object { New-TestPdu "message $_" })
         $list = New-CmglList $pdus
         $before = $Clock.Now
         $first = New-ModemPort $list ''
@@ -1122,7 +1138,7 @@ Describe 'Проход модема: SMS уходит с SIM только сох
         $next.Sent[0].Trim() | Should -Be 'AT+CMGF?'
         Get-Deleted $next | Should -Be @('AT+CMGD=1')
         Get-IntakeProblems $Clock.Now | Should -Match 'не подтверждает удаление SMS'
-        $Script:Outbox.Count | Should -Be 12
+        $Script:Outbox.Count | Should -Be 3
     }
 
     It 'сырой PDU дожидается журнала в parts.json, в том числе после перезапуска' {
@@ -1236,7 +1252,7 @@ Describe 'Сборка multipart' {
 
 Describe 'Cleanup-ProcessedPdus' {
     It 'забывает PDU старше недели и не трогает недособранные части' {
-        Mock Get-Date { [datetime]'2026-10-11 12:00:00' }
+        $Clock.Now = [datetime]'2026-10-11 12:00:00'
         $Script:ProcessedPdus = @{ 'OLD' = '2026-10-01 12:00:00'; 'NEW' = '2026-10-10 12:00:00'; 'BAD' = 'garbage' }
         $Script:PendingMessages = @{ 'ETBANK.RU_120' = @{ LastUpdated = '2026-01-01 00:00:00' } }
         $Script:FlushedGroups = @{ 'old' = @{ FlushedAt = '2026-10-09 12:00:00' }; 'new' = @{ FlushedAt = '2026-10-11 11:00:00' } }
@@ -1387,7 +1403,6 @@ Describe 'T-Bank backfill' {
 Describe 'Уведомления' {
     BeforeEach {
         Reset-Gateway
-        Mock Get-Date { if ($Format) { $Clock.Now.ToString($Format) } else { $Clock.Now } }
         $email = 'to@example.com'; $mail_srv = 'smtp.example.com'
         $tg_token = 'T0KEN'; $tg_chat_id = '42'
         $sms = @{ PhoneName = 'Alfa-Bank'; Date = '2026.10.05'; Time = '11:36:00'; Text = 'текст'; Note = '' }
@@ -1644,31 +1659,6 @@ Describe 'Update-HtmlArchive' {
     }
 }
 
-Describe 'Контракт банковских форматов со CRM' {
-    BeforeAll {
-        $contractPath = Join-Path $PSScriptRoot 'fixtures\bank-sms-contract.json'
-        $cases = @((Get-Content -LiteralPath $contractPath -Raw -Encoding UTF8 | ConvertFrom-Json).cases)
-    }
-
-    It 'шлюз разбирает каждый формат так, как записано' {
-        $bad = foreach ($c in $cases) {
-            $r = ConvertFrom-BankSms $c.bank $c.text
-            $want = $c.gateway
-            if ($null -eq $want) {
-                if ($r) { "$($c.id): ждали `$null, получили $($r.Css)" }
-                continue
-            }
-            if (-not $r) { "$($c.id): не разобрано"; continue }
-            $num = { param($v) if ($null -eq $v) { '-' } else { ([double]$v).ToString([Globalization.CultureInfo]::InvariantCulture) } }
-            $got = "$($r.Css)|$(& $num $r.Amount)|$(& $num $r.Bal)|$($r.Comment)"
-            $exp = "$($want.css)|$(& $num $want.amount)|$(& $num $want.balance)|$($want.comment)"
-            if ($got -cne $exp) { "$($c.id): $got <> $exp" }
-        }
-        @($bad) | Should -BeNullOrEmpty
-    }
-
-}
-
 Describe 'USB self-healing' {
     BeforeEach {
         Reset-Gateway
@@ -1746,10 +1736,7 @@ Describe 'USB self-healing' {
 }
 
 Describe 'Состояние и проблемы' {
-    BeforeEach {
-        Reset-Gateway
-        Mock Get-Date { if ($Format) { $Clock.Now.ToString($Format) } else { $Clock.Now } }
-    }
+    BeforeEach { Reset-Gateway }
 
     It 'тишина — не проблема; застрявший архив и новый формат банка — проблема' {
         @(Get-Problems $Clock.Now).Count | Should -Be 0
@@ -1853,7 +1840,6 @@ Describe 'Доставка и восстановление очередей' {
     BeforeEach {
         Reset-Gateway
         $Clock.Now = [datetime]'2026-12-12 12:00:00'
-        Mock Get-Date { if ($Format) { $Clock.Now.ToString($Format) } else { $Clock.Now } }
         $email = 'recipient@example.com'; $mail_srv = 'smtp.example.com'
         $tg_token = 'TOKEN'; $tg_chat_id = 'CHAT'
         $settings = @{

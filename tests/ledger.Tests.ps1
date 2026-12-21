@@ -52,6 +52,12 @@ Describe 'Локальные настройки выписки и отправи
 }
 
 Describe 'Контракт банковских форматов со CRM' {
+    BeforeDiscovery {
+        $contractPath = Join-Path $PSScriptRoot 'fixtures\bank-sms-contract.json'
+        $contract = Get-Content -LiteralPath $contractPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $sequences = @(foreach ($s in $contract.sequences) { @{ sequence = $s } })
+    }
+
     BeforeAll {
         $contractPath = Join-Path $PSScriptRoot 'fixtures\bank-sms-contract.json'
         $contract = Get-Content -LiteralPath $contractPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -79,51 +85,49 @@ Describe 'Контракт банковских форматов со CRM' {
         @($bad) | Should -BeNullOrEmpty
     }
 
-    It 'проводит общие последовательности и сохраняет остатки при повторной сверке' {
-        foreach ($s in $contract.sequences) {
-            Reset-Gateway
-            $path = New-TestArchive $s.file
-            $toRestore = @{}
-            foreach ($event in $s.events) {
-                $m = New-Sms $s.bank $event.text $event.dt
-                $m.EventId = $event.id
-                Write-ArchiveFile $m | Should -BeTrue
-                if ($event.restore) { $toRestore[$event.id] = $m; continue }
-                if ($toRestore.ContainsKey($event.id)) { continue }
-                [void](Update-HtmlArchive $m)
-            }
-            $records = Read-ArchiveRecords
-            $records.Count | Should -Be $s.tsv.Count -Because $s.id
-            for ($i = 0; $i -lt $s.tsv.Count; $i++) { $records[$i].Text | Should -BeExactly $s.events[$s.tsv[$i]].text }
-            if ($s.bank -eq 'IP-Business') {
-                $entries = @(foreach ($event in $s.events) {
-                    $entry = New-HtmlEntry (ConvertFrom-BankSms $s.bank $event.text) $event.dt $true
-                    $entry.EventId = $event.id
-                    $entry
-                })
-                [array]::Reverse($entries)
-                $repaired = Repair-HtmlTable (Read-TextFile $path) $true $entries
-                $repaired.Stats.Ambiguous | Should -Be 0
-                $repaired.Stats.Added | Should -Be 1
-                $repaired = Repair-HtmlTable $repaired.Html $true $entries
-                $repaired.Changes.Count | Should -Be 0
-                [IO.File]::WriteAllText($path, $repaired.Html)
-            }
-            Invoke-RebuildHtml $s.bank $true $true | Should -Be 0
-            $page = Read-TextFile $path
-            $rows = @(Get-HtmlRows $page)
-            $rows.Count | Should -Be $s.html.Count -Because $s.id
-            for ($i = 0; $i -lt $rows.Count; $i++) {
-                $got = $rows[$i]; $want = $s.html[$i]
-                $got.Dt | Should -Be $want.dt
-                $got.EventId | Should -Be ([string]$want.id)
-                $got.Css | Should -Be $want.kind
-                $got.Bal | Should -Be $want.balance
-                ([double]$got.Inc + [double]$got.Exp) | Should -Be ([double]$want.amount)
-                (Get-NormalizedComment $got.Comment) | Should -BeExactly $want.comment
-            }
-            (Repair-HtmlTable $page ($s.bank -eq 'IP-Business')).Changes.Count | Should -Be 0
+    It 'проводит последовательность <sequence.id> и сохраняет остатки при повторной сверке' -ForEach $sequences {
+        $s = $sequence
+        Reset-Gateway
+        $path = New-TestArchive $s.file
+        $toRestore = @{}
+        foreach ($event in $s.events) {
+            $m = New-Sms $s.bank $event.text $event.dt
+            $m.EventId = $event.id
+            Write-ArchiveFile $m | Should -BeTrue
+            if ($event.restore) { $toRestore[$event.id] = $m; continue }
+            if ($toRestore.ContainsKey($event.id)) { continue }
+            [void](Update-HtmlArchive $m)
         }
+        $archiveTexts = @(foreach ($record in Read-ArchiveRecords) { $record.Text })
+        $expectedTexts = @(foreach ($index in $s.tsv) { $s.events[$index].text })
+        $archiveTexts | Should -BeExactly $expectedTexts
+        if ($s.bank -eq 'IP-Business') {
+            $entries = @(foreach ($event in $s.events) {
+                $entry = New-HtmlEntry (ConvertFrom-BankSms $s.bank $event.text) $event.dt $true
+                $entry.EventId = $event.id
+                $entry
+            })
+            [array]::Reverse($entries)
+            $repaired = Repair-HtmlTable (Read-TextFile $path) $true $entries
+            $repaired.Stats.Ambiguous | Should -Be 0
+            $repaired.Stats.Added | Should -Be 1
+            $repaired = Repair-HtmlTable $repaired.Html $true $entries
+            $repaired.Changes.Count | Should -Be 0
+            [IO.File]::WriteAllText($path, $repaired.Html)
+        }
+        Invoke-RebuildHtml $s.bank $true $true | Should -Be 0
+        $page = Read-TextFile $path
+        $rows = @(Get-HtmlRows $page)
+        $rows.Count | Should -Be $s.html.Count -Because $s.id
+        for ($i = 0; $i -lt $rows.Count; $i++) {
+            $got = $rows[$i]; $want = $s.html[$i]
+            $actualRow = @($got.Dt, $got.EventId, $got.Css, $got.Bal,
+                ([double]$got.Inc + [double]$got.Exp), (Get-NormalizedComment $got.Comment))
+            $expectedRow = @($want.dt, [string]$want.id, $want.kind, $want.balance,
+                [double]$want.amount, $want.comment)
+            $actualRow | Should -BeExactly $expectedRow -Because "expected date, ID, kind, balance, amount and comment in row $($i + 1)"
+        }
+        (Repair-HtmlTable $page ($s.bank -eq 'IP-Business')).Changes.Count | Should -Be 0
     }
 
 }

@@ -4022,7 +4022,7 @@ function Get-MessageExplanation {
     $history = $null; $replay = $null
     if ($selection -match '^archive:(\d+)$') {
         $n = [int]$Matches[1]
-        $records = @((Read-ArchiveRecords) | Sort-Object Dt, Sender, Text)
+        $records = @((Read-ArchiveRecords) | Sort-Object { $_.Dt }, { $_.Sender }, { $_.Text }, { $_.LineNumber })
         if ($n -lt 1 -or $n -gt $records.Count) { throw 'archive record number is outside the archive' }
         $r = $records[$n-1]; $d, $t = $r.Dt -split ' '
         $m = @{ PhoneName=$r.Sender; Date=$d; Time=$t; Text=$r.Text; IsIncomplete=$r.Incomplete; ArchiveOnly=$true }
