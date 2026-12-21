@@ -24,6 +24,33 @@
     }
 }
 
+Describe 'Локальные настройки выписки и отправителя' {
+    It 'сохраняет прежнюю выписку, псевдонимы и адрес From' {
+        $site = Join-Path $root 'site.json'
+        $profile = @{
+            business_bank_name = 'IP-Example'
+            business_archive_file = 'ip_example_archive.html'
+            phone_aliases = @{ '+12025550123' = 'Test contact' }
+            sender_domain = 'example.net'
+        }
+        try {
+            [IO.File]::WriteAllText($site, ($profile | ConvertTo-Json))
+            Import-SiteSettings
+            $phoneBook['+12025550123'] | Should -Be 'Test contact'
+            $phoneBook['ETBANK.RU'] | Should -Be 'IP-Example'
+            (Get-MailFrom 'Example Sender').Address | Should -Be 'Example_Sender@example.net'
+
+            $path = New-TestArchive 'ip_example_archive.html'
+            $bank = $phoneBook['ETBANK.RU']
+            Update-HtmlArchive (New-Sms $bank 'Счет 4080. Остаток 500.00 RUB.') | Should -Be 'snapshot'
+            [IO.File]::ReadAllText($path) | Should -Match '500\.00'
+        } finally {
+            Remove-Item -LiteralPath $site -ErrorAction SilentlyContinue
+            . (Join-Path $PSScriptRoot '..\sms.ps1') -DataRoot $root
+        }
+    }
+}
+
 Describe 'Контракт банковских форматов со CRM' {
     BeforeAll {
         $contractPath = Join-Path $PSScriptRoot 'fixtures\bank-sms-contract.json'

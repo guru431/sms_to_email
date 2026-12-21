@@ -73,7 +73,7 @@ The result includes `Css = debit`, `Amount = 450` and `Bal = 52550`. You can try
 ### Connect a modem
 
 1. Install the HUAWEI E173 driver and check the COM port name in Windows Device Manager. The driver installer is separate from this repository.
-2. Prepare a private data directory with writable `archive`, `check` and `log` folders. The gateway updates **existing** bank pages. For a fresh installation, prepare empty copies of the four `*_archive.html` templates with the original headers, empty `<tbody>` sections and zeroed footer counts. Keep `index.html` alongside them.
+2. Prepare a private data directory with writable `archive`, `check` and `log` folders. Copy the [archive index](examples/index.html) into `archive`, then copy the [empty statement](examples/statement.html) into the same directory as `alfa_bank_archive.html`, `sberbank_archive.html`, `ip_business_archive.html` and `tbank_archive.html`.
 3. Copy [config.example.json](config.example.json) to `config.json` in the data directory. Match `modemFriendlyName` to the device. Replace the SMTP and Telegram placeholders, clear unused credentials or set `"archive_only": true`. Restrict access to the configuration, archives, queue and logs. They can contain credentials, payment details and login codes.
 4. Check the installation first. Replace the example path below with your data directory.
 
@@ -87,7 +87,7 @@ powershell -NoProfile -File .\sms.ps1 -Diagnose -DataRoot C:\SMS\data
 powershell -NoProfile -File .\sms.ps1 -DataRoot C:\SMS\data
 ```
 
-> **Updating an existing installation?** Back up and replace only `sms.ps1`.
+> **Updating an existing installation?** Back up `sms.ps1` and your data directory. Use [local settings](docs/gateway.md#настройки-установки) to preserve custom sender aliases, statement filenames and the From domain before you replace the script.
 
 ## How it works
 
@@ -129,6 +129,11 @@ if ($key) { .\sms.ps1 -Explain $key -DataRoot $data }
 ### Tests
 
 The [gateway tests](tests/sms.Tests.ps1) use a simulated serial port. The [statement tests](tests/ledger.Tests.ps1) work on temporary files.
+
+```powershell
+Import-Module Pester -MinimumVersion 5.5.0
+Invoke-Pester -Path tests -CI
+```
 
 ## Documentation
 

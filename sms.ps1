@@ -101,6 +101,8 @@ $Script:BankArchives = [ordered]@{
     'IP-Business' = @{ File = 'ip_business_archive.html'; Computed = $true }
     'T-Bank'       = @{ File = 'tbank_archive.html';        Computed = $false }
 }
+$Script:BusinessBankName = 'IP-Business'
+$Script:SenderDomain = 'sms.example.invalid'
 
 # State kept in check\parts.json (Save-Parts / Load-Parts)
 $Script:PendingMessages = @{}     # multipart groups being collected, by group id
@@ -597,7 +599,7 @@ function ConvertFrom-BankSms {
             if ($comment -notlike 'Зачисление от *') { $bal = $Matches[2] }
             return (New-ParsedBankOperation $css $Matches[1] $bal $comment)
         }
-        'IP-Business' {
+        { $_ -eq 'IP-Business' -or $_ -eq $Script:BusinessBankName } {
             if ($text -match '(?i)Остаток\s+([\d.]+)\s+RUB') {
                 return (New-ParsedBankOperation 'snapshot' '0' $Matches[1] '')
             }
@@ -2205,7 +2207,7 @@ function Get-MailFrom {
     param([string]$sender)
     $local = ($sender -replace '[^A-Za-z0-9+_-]', '_').Trim('_')
     if (-not $local) { $local = 'sms' }
-    return New-Object System.Net.Mail.MailAddress("$local@sms.example.invalid", $sender)
+    return New-Object System.Net.Mail.MailAddress("$local@$Script:SenderDomain", $sender)
 }
 
 function Send-SmsEmail {
@@ -3675,7 +3677,8 @@ function Get-SmsExplanation {
         $crm = 'unverified format; verify CRM import separately'
         if (-not $contract) { $contract = Get-BankContract }
         $format = $message.Text.Trim() -replace '\s+', ' '
-        $examples = @($contract.cases | Where-Object { $_.bank -eq $message.PhoneName -and ($_.text.Trim() -replace '\s+', ' ') -ceq $format })
+        $contractBank = if ($message.PhoneName -eq $Script:BusinessBankName) { 'IP-Business' } else { $message.PhoneName }
+        $examples = @($contract.cases | Where-Object { $_.bank -eq $contractBank -and ($_.text.Trim() -replace '\s+', ' ') -ceq $format })
         if ($examples.Count -eq 1) {
             $crm = if ($examples[0].crm) { 'sms-parser; verify CRM import separately' } else { 'HTML-only; excluded from CRM SMS parser' }
         }
@@ -4051,7 +4054,52 @@ function Get-MessageExplanation {
     return $explanation
 }
 
+function Import-SiteSettings {
+    $path = Join-Path $DataRoot 'site.json'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+    $site = Read-GatewayJsonFile $path
+    $name = 'IP-Business'
+    if ($site.ContainsKey('business_bank_name')) {
+        $name = $site.business_bank_name
+        if ($name -isnot [string] -or $name -notmatch '^[\p{L}\p{N}][\p{L}\p{N} _-]{0,63}$' -or
+            ($name -ne 'IP-Business' -and $Script:BankArchives.Contains($name))) {
+            throw 'site.json: invalid business_bank_name'
+        }
+    }
+    $bank = $Script:BankArchives['IP-Business']
+    if ($site.ContainsKey('business_archive_file')) {
+        if ($site.business_archive_file -isnot [string] -or $site.business_archive_file -notmatch '^ip_[a-z0-9_-]+_archive\.html$') {
+            throw 'site.json: invalid business_archive_file'
+        }
+        $bank.File = $site.business_archive_file
+    }
+    if ($name -ne 'IP-Business') {
+        foreach ($sender in @($phoneBook.Keys | Where-Object { $phoneBook[$_] -eq 'IP-Business' })) {
+            $phoneBook[$sender] = $name
+        }
+        $Script:BankArchives.Remove('IP-Business')
+        $Script:BankArchives.Insert(2, $name, $bank)
+        $Script:BusinessBankName = $name
+    }
+    if ($site.ContainsKey('phone_aliases')) {
+        if ($site.phone_aliases -isnot [hashtable]) { throw 'site.json: phone_aliases must be an object' }
+        foreach ($sender in $site.phone_aliases.Keys) {
+            $alias = $site.phone_aliases[$sender]
+            if ($alias -isnot [string] -or $alias -notmatch '^[^\x00-\x1f\x7f]+$') { throw 'site.json: invalid phone_aliases entry' }
+            $phoneBook[$sender] = $alias
+        }
+    }
+    if ($site.ContainsKey('sender_domain')) {
+        if ($site.sender_domain -isnot [string] -or $site.sender_domain -notmatch '^[a-z0-9-]+(?:\.[a-z0-9-]+)+$') {
+            throw 'site.json: invalid sender_domain'
+        }
+        $Script:SenderDomain = $site.sender_domain
+    }
+}
+
 if ($dotSourced) { return }
+
+try { Import-SiteSettings } catch { Write-Host "$_"; exit 1 }
 
 $Script:LogToConsole = $maintenance
 if ($maintenance) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 }

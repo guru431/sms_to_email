@@ -18,10 +18,10 @@ config.json
 .tmp/
 
 # Private deployment settings and gateway data.
-/site.json
-/archive/
-/check/
-/log/
+site.json
+archive/
+check/
+log/
 /HUAWEI_Driver_*/
 /*.cer
 /backfill_ipd_*
