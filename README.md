@@ -87,7 +87,7 @@ powershell -NoProfile -File .\sms.ps1 -Diagnose -DataRoot C:\SMS\data
 powershell -NoProfile -File .\sms.ps1 -DataRoot C:\SMS\data
 ```
 
-> **Updating an existing installation?** The repository’s `archive/`, `check/` and `log/` contain historical data. Never copy them over live data. Back up and replace only `sms.ps1`, run `-Diagnose`, restart the `\sms_to_email` scheduled task and run `-Diagnose` again. Verify the running version and a fresh modem poll. To roll back, restore the previous script and restart the task.
+> **Updating an existing installation?** Back up and replace only `sms.ps1`.
 
 ## How it works
 
@@ -128,11 +128,7 @@ if ($key) { .\sms.ps1 -Explain $key -DataRoot $data }
 
 ### Tests
 
-The [gateway tests](tests/sms.Tests.ps1) use a simulated serial port. The [statement tests](tests/ledger.Tests.ps1) work on temporary files. The fast and full suites use the same command on the development workstation, with Pester 5.5+ and the shared `[installation]` runner.
-
-```powershell
-powershell -NoProfile -Command "Import-Module Pester -MinimumVersion 5.5.0; Invoke-Pester -Path tests -CI"
-```
+The [gateway tests](tests/sms.Tests.ps1) use a simulated serial port. The [statement tests](tests/ledger.Tests.ps1) work on temporary files.
 
 ## Documentation
 
@@ -142,3 +138,4 @@ powershell -NoProfile -Command "Import-Module Pester -MinimumVersion 5.5.0; Invo
 | [Screenshot gallery](docs/screenshots/README.md) | Sample payments, reconciliation and delivery status |
 | [Maintenance guide](docs/maintenance.md) (Russian) | Selective replay, notification retries, rule testing and recovery |
 | [Bank SMS contract](tests/fixtures/bank-sms-contract.json) | Examples with expected gateway and CRM results |
+| [Gateway internals](docs/gateway.md) | Read before changing intake, delivery, file formats or tests |
