@@ -125,16 +125,17 @@ if ($key) { .\sms.ps1 -Explain $key -DataRoot $data }
 ```
 
 - В `-Explain` можно передать хэш PDU нужной SMS. Добавьте `-CandidateRule`, чтобы проверить новое правило разбора на этом сообщении и примерах из общего контракта.
-- `-PreviewRetry` показывает, какие уведомления можно отправить повторно и по каким каналам. Перед повтором через `check/retry-notify` прочитайте [инструкцию](docs/maintenance.md).
+- `-PreviewRetry` показывает, какие уведомления можно отправить повторно и по каким каналам. Перед повтором прочитайте [инструкцию](docs/maintenance.md). Команда `-QueueRetry` создаёт запрос только с `-Apply`.
 - `-Replay` показывает, что можно восстановить из журнала. Для старых дампов модема добавьте `-From log`. Команда `-RebuildHtml` сохраняет пробные страницы в `check/rebuild-preview/`. Прежде чем добавить `-Apply` к любой из этих двух команд, проверьте результат и остановите шлюз для этого каталога. Блокировка `check/gateway.lock` разрешает запись только одному процессу.
 
 ### Тесты
 
 [Тесты шлюза](tests/sms.Tests.ps1) имитируют последовательный порт, а [тесты выписок](tests/ledger.Tests.ps1) работают с временными файлами.
 
+Нужны Windows PowerShell 5.1 и Pester 5.5 или новее. [Скрипт запуска](scripts/test.ps1) проверяет CLI, ограничивает время всего прогона 60 секундами и проверяет изменения через Git.
+
 ```powershell
-Import-Module Pester -MinimumVersion 5.5.0
-Invoke-Pester -Path tests -CI
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1
 ```
 
 ## Документация

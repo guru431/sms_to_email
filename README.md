@@ -123,16 +123,17 @@ if ($key) { .\sms.ps1 -Explain $key -DataRoot $data }
 ```
 
 - `-Explain` accepts a PDU key from the selected message. Add `-CandidateRule` to try a parser rule against that message and the shared bank examples.
-- `-PreviewRetry` lists pending retries by channel. See the [maintenance guide](docs/maintenance.md) before requesting a retry with `check/retry-notify`.
+- `-PreviewRetry` lists pending retries by channel. See the [maintenance guide](docs/maintenance.md) before using `-QueueRetry`. Only `-QueueRetry -Apply` writes a request.
 - `-Replay` previews recovery from the journal. Use `-From log` for older modem dumps. `-RebuildHtml` writes previews to `check/rebuild-preview/`. Review the results and stop the gateway for that directory before adding `-Apply` to either command. Only one writer can hold `check/gateway.lock`.
 
 ### Tests
 
 The [gateway tests](tests/sms.Tests.ps1) use a simulated serial port. The [statement tests](tests/ledger.Tests.ps1) work on temporary files.
 
+Use Windows PowerShell 5.1 and Pester 5.5 or later. The [test runner](scripts/test.ps1) checks the CLI, runs the suite within a 60-second limit and checks the Git diff.
+
 ```powershell
-Import-Module Pester -MinimumVersion 5.5.0
-Invoke-Pester -Path tests -CI
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1
 ```
 
 ## Documentation

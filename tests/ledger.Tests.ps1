@@ -192,7 +192,7 @@ Describe 'Сверка строк выписки и сохранение исх�
         Write-ArchiveFile $m | Should -BeTrue
         Mock Get-Date { '20261212-170000' } -ParameterFilter { $Format -eq 'yyyyMMdd-HHmmss' }
         Mock New-ShortId { 'readonly' }
-        $backup = "$path.bak-20261212-170000-readonly"
+        $backup = Get-ArchiveBackup $path '.bak-20261212-170000-readonly'
         [IO.File]::WriteAllText($backup, 'sentinel')
         [IO.File]::SetAttributes($backup, [IO.FileAttributes]::ReadOnly)
         $before = (Get-FileHash $path).Hash
@@ -201,5 +201,95 @@ Describe 'Сверка строк выписки и сохранение исх�
             (Get-FileHash $path).Hash | Should -Be $before
             [IO.File]::ReadAllText($backup) | Should -BeExactly 'sentinel'
         } finally { [IO.File]::SetAttributes($backup, [IO.FileAttributes]::Normal) }
+    }
+}
+
+Describe 'Остатки банков и порядок операций' {
+    BeforeEach { Reset-Gateway }
+
+    It 'вставка и пересборка находят единственную цепочку в одной секунде' {
+        $dt = '2026.10.05 11:01:00'
+        $seed = New-HtmlRow 'credit' '2026.10.05 11:00:00' 100 0 0 'seed'
+        $late = New-HtmlRow 'credit' $dt 250 50 0 'B' 'second'
+        $early = New-HtmlEntry @{Css='credit';Amount=100;Bal=200;Comment='A'} $dt $false
+        $gap = New-UnknownRow $dt 100 200
+        $raw = New-HtmlRow 'credit' $dt 200 100 0 'A' 'first'
+        $inserted = Add-HtmlEntry "<tbody>$seed$gap$late</tbody>" $early $false 3>$null
+        $rebuilt = Repair-HtmlTable "<tbody>$seed$gap$late$raw</tbody>" $false 3>$null
+        foreach ($page in $inserted.Html, $rebuilt.Html) {
+            @(Get-HtmlRows $page).Bal | Should -Be @(100,200,250)
+            Measure-HtmlArithmetic $page | Should -Be 0
+        }
+    }
+
+    It 'переносит сверку ИП только когда это сокращает расхождение' {
+        $dt = '2026.10.05 11:01:00'
+        $seed = New-HtmlRow 'snapshot' '2026.10.05 11:00:00' 100 0 0 'seed'
+        $debit = New-HtmlEntry @{Css='debit';Amount=30;Comment='B'} $dt $true
+        foreach ($balance in 70,100) {
+            $snap = New-HtmlRow 'snapshot' $dt $balance 0 0 'check'
+            $r = Add-HtmlEntry "<tbody>$seed$snap</tbody>" $debit $true 3>$null
+            $rows = @(Get-HtmlRows $r.Html)
+            $rows.Count | Should -Be 3
+            $rows[-1].Bal | Should -Be 70
+            $rows[-1].Css | Should -Be $(if ($balance -eq 70) { 'snapshot' } else { 'debit' })
+        }
+    }
+
+    It 'сохраняет второе списание с тем же описанием при точном времени и в окне' {
+        $dt = '2026.10.05 11:01:00'
+        $old = New-HtmlRow 'debit' $dt 900 0 100 'A' 'old'
+        foreach ($time in $dt, '2026.10.05 11:02:00') {
+            $next = New-HtmlEntry @{Css='debit';Amount=100;Bal=800;Comment='A'} $time $false
+            $r = Repair-HtmlTable "<tbody>$old</tbody>" $false @($next) 3>$null
+            $r.Stats.Added | Should -Be 1
+            $r.Stats.Corrected | Should -Be 0
+            @(Get-HtmlRows $r.Html).Bal | Should -Be @(900,800)
+            $next.Bal = 430
+            $r = Repair-HtmlTable "<tbody>$old</tbody>" $false @($next) 3>$null
+            $r.Stats.Ambiguous | Should -Be 1
+            $r.Stats.Corrected | Should -Be 0
+        }
+    }
+
+    It 'проверяет скачок перед сверкой и округляет копейки одинаково' {
+        $seed = New-HtmlRow 'snapshot' 'a' 100 0 0 'seed'
+        $check = New-HtmlRow 'snapshot' 'b' 500 0 0 'check'
+        $blank = New-HtmlRow 'credit' 'a' $null 100 0 'blank'
+        Measure-HtmlArithmetic "<tbody>$seed$check</tbody>" | Should -Be 1
+        Measure-HtmlArithmetic "<tbody>$blank$check</tbody>" | Should -Be 0
+        Format-Bal (ConvertFrom-CellNumber '-1.005') | Should -BeExactly '-1.01'
+        (ConvertFrom-CellNumber '12.30') | Should -BeOfType decimal
+    }
+
+    It 'безопасно обновляет страницу с BODY в верхнем регистре' {
+        $html = Set-ArchiveUi '<HTML><BODY></BODY></HTML>' $false
+        $html | Should -Match 'sms-ui:ui2'
+        $html | Should -Not -Match 'sum\.innerHTML'
+        $html | Should -Match 'isFinite\(n\)'
+        New-HtmlRow 'credit' '<bad>' 1 1 0 'a' | Should -Match '&lt;bad&gt;'
+        New-UnknownRow '<bad>' 1 0 | Should -Match '&lt;bad&gt;'
+    }
+
+    It 'использует одно имя счёта ИП в выбранном примере и во всём контракте' {
+        $site = Join-Path $root 'site.json'
+        $file = Join-Path $root 'candidate.json'
+        try {
+            [IO.File]::WriteAllText($site, '{"business_bank_name":"IP-Example"}')
+            Import-SiteSettings
+            $m = New-Sms 'IP-Example' 'Счет 4080. Остаток 10.00 RUB.'
+            Write-ArchiveFile $m | Should -BeTrue
+            foreach ($name in 'IP-Example','IP-Business') {
+                $rule = @{bank=$name;css='snapshot';text_pattern='Остаток (?<balance>\d+)'}
+                [IO.File]::WriteAllText($file, ($rule | ConvertTo-Json), [Text.Encoding]::UTF8)
+                $c = (Get-MessageExplanation 'archive:1' 'journal' $file).Candidate
+                $c.Selected.Bal | Should -Be 10
+                $c.ContractPassed | Should -BeFalse
+                ($c.Contract | Where-Object Case -eq 'ipd-snapshot').CandidateMatched | Should -BeTrue
+            }
+        } finally {
+            Remove-Item -LiteralPath $site -ErrorAction SilentlyContinue
+            . (Join-Path $PSScriptRoot '..\sms.ps1') -DataRoot $root
+        }
     }
 }

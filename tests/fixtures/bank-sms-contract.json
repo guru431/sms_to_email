@@ -453,6 +453,146 @@
       "text": "Предодобрили вам кредитку с\u00a0лимитом до\u00a01\u00a0млн\u00a0р.: t.tb.ru/x",
       "gateway": null,
       "crm": null
+    },
+    {
+      "id": "alfa-dotted-credit",
+      "bank": "Alfa-Bank",
+      "text": "Postupilo 10.00 schet *0001 p/p No.17. Ostatok 120.00",
+      "gateway": {
+        "css": "credit",
+        "amount": 10,
+        "balance": 120,
+        "comment": "Поступление"
+      },
+      "crm": {
+        "direction": "credit",
+        "amount": 10,
+        "balance": 120,
+        "payer": null
+      }
+    },
+    {
+      "id": "alfa-dotted-debit",
+      "bank": "Alfa-Bank",
+      "text": "Spisano 12.00 schet *0001 OZON.RU. Ostatok -2.00",
+      "gateway": {
+        "css": "debit",
+        "amount": 12,
+        "balance": -2,
+        "comment": "Списание"
+      },
+      "crm": {
+        "direction": "debit",
+        "amount": 12,
+        "balance": -2,
+        "payer": null
+      }
+    },
+    {
+      "id": "alfa-two",
+      "bank": "Alfa-Bank",
+      "text": "Postupilo 10.00 schet *0001. Ostatok 50.00 Spisano 20.00 schet *0001. Ostatok 30.00",
+      "gateway": null,
+      "crm": null,
+      "gateway_classification": "unknown-format"
+    },
+    {
+      "id": "alfa-fx",
+      "bank": "Alfa-Bank",
+      "text": "Postupilo 10.00 schet *0001. Ostatok 500.00 EUR",
+      "gateway": null,
+      "crm": null,
+      "gateway_classification": "unknown-format"
+    },
+    {
+      "id": "alfa-false-balance",
+      "bank": "Alfa-Bank",
+      "text": "Spisano 5.00 schet *0001 v adres A. Ostatok 10.00 B. Ostatok 20.00",
+      "gateway": null,
+      "crm": null,
+      "gateway_classification": "unknown-format"
+    },
+    {
+      "id": "ip-two",
+      "bank": "IP-Business",
+      "text": "Счет 4080. Списание 50.00 RUB. Контрагент А. Счет 4080. Остаток 100.00 RUB.",
+      "gateway": null,
+      "crm": null,
+      "gateway_classification": "unknown-format"
+    },
+    {
+      "id": "ip-overdraft-unconfirmed",
+      "bank": "IP-Business",
+      "text": "Счет 4080. Остаток -10.00 RUB.",
+      "gateway": null,
+      "crm": null,
+      "gateway_classification": "unknown-format"
+    },
+    {
+      "id": "tbank-two",
+      "bank": "T-Bank",
+      "text": "Пополнение. Счет RUB. 10 RUB. Доступно 20 RUB. Пополнение. Счет RUB. 15 RUB. Доступно 35 RUB",
+      "gateway": null,
+      "crm": null,
+      "gateway_classification": "unknown-format"
+    },
+    {
+      "id": "tbank-overdraft-unconfirmed",
+      "bank": "T-Bank",
+      "text": "Снятие, карта *0000. 40 ₽. Банкомат. Доступно -10 ₽",
+      "gateway": null,
+      "crm": null,
+      "gateway_classification": "unknown-format"
+    },
+    {
+      "id": "tbank-final-period",
+      "bank": "T-Bank",
+      "text": "Пополнение. Счет RUB. 10 RUB. Доступно 30 ₽.",
+      "gateway": {
+        "css": "credit",
+        "amount": 10,
+        "balance": 30,
+        "comment": "Пополнение (перевод с другого счёта)"
+      },
+      "crm": {
+        "direction": "credit",
+        "amount": 10,
+        "balance": 30,
+        "payer": null
+      }
+    },
+    {
+      "id": "sber-final-period",
+      "bank": "Sberbank",
+      "text": "СЧЁТ0001 Зачисление 10 RUB. Баланс: 40 RUB.",
+      "gateway": {
+        "css": "credit",
+        "amount": 10,
+        "balance": 40,
+        "comment": "Зачисление"
+      },
+      "crm": {
+        "direction": "credit",
+        "amount": 10,
+        "balance": 40,
+        "payer": null
+      }
+    },
+    {
+      "id": "service-otp",
+      "bank": "Sberbank",
+      "text": "Никому не говорите код 1234. Оплата 1500р в магазине",
+      "gateway": null,
+      "crm": null,
+      "gateway_classification": "non-financial"
+    },
+    {
+      "id": "service-date",
+      "bank": "Sberbank",
+      "text": "Оплата услуг с 01.06 по 15.07",
+      "gateway": null,
+      "crm": null,
+      "gateway_classification": "non-financial"
     }
   ],
   "sequences": [
