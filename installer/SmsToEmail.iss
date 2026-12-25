@@ -26,14 +26,27 @@ SolidCompression=yes
 
 [Languages]
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
 ru.WelcomeLabel1=Установка SMS to Email
 ru.WelcomeLabel2=Программа принимает SMS с USB-модема, сохраняет их в архив и отправляет на почту или в Telegram.%n%nПосле установки выберите модем и включите приём. Существующие архивы и настройки сохранятся.
+en.WelcomeLabel1=Install SMS to Email
+en.WelcomeLabel2=SMS to Email receives messages through a USB modem, saves them to an archive and forwards them by email or Telegram.%n%nAfter installation, choose a modem and start reception. Your existing archives and settings will be kept.
+
+[CustomMessages]
+ru.CreateDesktopIcon=Создать ярлык на рабочем столе
+en.CreateDesktopIcon=Create a desktop shortcut
+ru.StartInTray=Запускать в трее при входе в Windows
+en.StartInTray=Start in the tray at Windows sign-in
+ru.UninstallApp=Удалить SMS to Email
+en.UninstallApp=Uninstall SMS to Email
+ru.LaunchApp=Открыть SMS to Email
+en.LaunchApp=Open SMS to Email
 
 [Tasks]
-Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; Flags: unchecked
-Name: "autostart"; Description: "Запускать в трее при входе в Windows"; Flags: unchecked; Check: NoStartup
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
+Name: "autostart"; Description: "{cm:StartInTray}"; Flags: unchecked; Check: NoStartup
 
 [Files]
 Source: "{#Binary}"; DestDir: "{app}"; Flags: ignoreversion
@@ -41,14 +54,14 @@ Source: "..\scripts\register-server-startup.ps1"; DestDir: "{app}"; Flags: ignor
 
 [Icons]
 Name: "{group}\SMS to Email"; Filename: "{app}\SmsToEmail.exe"
-Name: "{group}\Удалить SMS to Email"; Filename: "{uninstallexe}"
+Name: "{group}\{cm:UninstallApp}"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\SMS to Email"; Filename: "{app}\SmsToEmail.exe"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SmsToEmail"; ValueData: """{app}\SmsToEmail.exe"" --tray"; Tasks: autostart; Flags: createvalueifdoesntexist
 
 [Run]
-Filename: "{app}\SmsToEmail.exe"; Description: "Открыть SMS to Email"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\SmsToEmail.exe"; Description: "{cm:LaunchApp}"; Flags: postinstall nowait skipifsilent
 
 [Code]
 const

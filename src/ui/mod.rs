@@ -1,6 +1,7 @@
 //! Native controls and GDI. All HWND and GDI ownership stays on the message thread.
 #![allow(unsafe_op_in_unsafe_fn)]
 mod draw;
+mod language;
 mod tray;
 use crate::{
     config,
@@ -10,6 +11,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use draw::{AMBER, Fonts, GREEN, IDLE, RED};
+use language::Language;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
@@ -52,6 +54,7 @@ const APPLY_DIR: u32 = 22;
 const CHECK: u32 = 23;
 const PORTS: u32 = 24;
 const USB: u32 = 25;
+const LANGUAGE: u32 = 26;
 const DIRECTORY: u32 = 39;
 const MODEM: u32 = 40;
 const FIELDS: [&str; 8] = [
@@ -93,7 +96,35 @@ fn alert(hwnd: HWND, text: &str, flags: u32) -> i32 {
     unsafe { MessageBoxW(hwnd, wide(text).as_ptr(), w!("SMS to Email"), flags) }
 }
 pub fn error(text: &str) {
-    alert(null_mut(), text, MB_ICONERROR);
+    let language = if env::args_os().any(|arg| arg == "--data-dir") {
+        Language::default()
+    } else {
+        profile_path()
+            .and_then(|path| read_profile(&path))
+            .map(|profile| Language::from_code(profile["language"].as_str()))
+            .unwrap_or_default()
+    };
+    alert(null_mut(), &language.diagnostic(text), MB_ICONERROR);
+}
+fn profile_path() -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(env::var_os("LOCALAPPDATA").context("Нет LOCALAPPDATA")?)
+            .join("SmsToEmail/profile.json"),
+    )
+}
+fn read_profile(path: &Path) -> Result<Value> {
+    if path.try_exists()? {
+        storage::json_file(path)
+    } else {
+        Ok(json!({}))
+    }
+}
+fn update_profile(path: &Path, update: impl FnOnce(&mut Value)) -> Result<()> {
+    let mut profile = read_profile(path)?;
+    ensure!(profile.is_object(), "Проверьте формат profile.json");
+    update(&mut profile);
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    storage::atomic(path, &serde_json::to_vec(&profile)?, None)
 }
 fn run_value() -> Result<String> {
     Ok(format!("\"{}\" --tray", env::current_exe()?.display()))
@@ -105,11 +136,15 @@ fn get_autorun() -> Option<String> {
         .get_value(RUN_NAME)
         .ok()
 }
-fn set_autorun(enabled: bool) -> Result<()> {
+fn set_autorun(enabled: bool, language: Language) -> Result<()> {
     let cmd = run_value()?;
     ensure!(
         get_autorun().is_none_or(|v| v == cmd),
-        "В автозапуске уже зарегистрирована другая копия программы"
+        "{}",
+        language.text(
+            "В автозапуске уже зарегистрирована другая копия программы",
+            "Another copy of the application is already registered for startup",
+        )
     );
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
     if enabled {
@@ -145,6 +180,34 @@ fn tray_rejects_stale_or_future_server_status() {
     }
 }
 
+#[test]
+fn language_preference_preserves_profile_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("profile.json");
+    let existing = json!({
+        "directory": r"C:\SMS\data",
+        "enabled": false,
+        "monitor": true,
+        "future_setting": 42,
+    });
+    std::fs::write(&path, serde_json::to_vec(&existing).unwrap()).unwrap();
+
+    let current = read_profile(&path).unwrap();
+    assert_eq!(
+        Language::from_code(current["language"].as_str()),
+        Language::Russian
+    );
+    update_profile(&path, |profile| profile["language"] = json!("en")).unwrap();
+
+    let mut profile = read_profile(&path).unwrap();
+    assert_eq!(
+        Language::from_code(profile["language"].as_str()),
+        Language::English
+    );
+    profile.as_object_mut().unwrap().remove("language");
+    assert_eq!(profile, existing);
+}
+
 struct App {
     hwnd: HWND,
     scale: Scale,
@@ -152,6 +215,7 @@ struct App {
     tray: tray::Tray,
     root: PathBuf,
     profile: Option<PathBuf>,
+    language: Language,
     monitor: bool,
     cfg: Value,
     saved: bool,
@@ -165,27 +229,21 @@ struct App {
     quitting: bool,
     status: Value,
     problem: String,
-    events: VecDeque<(String, String)>,
+    events: VecDeque<(String, String, String)>,
     usb: bool,
 }
 
 impl App {
     unsafe fn create(hwnd: HWND, scale: Scale, dir: Option<PathBuf>) -> Result<(Self, bool)> {
-        let (root, profile, resume, monitor) = if let Some(dir) = dir {
-            (dir, None, false, false)
+        let (root, profile, resume, monitor, language) = if let Some(dir) = dir {
+            (dir, None, false, false, Language::default())
         } else {
-            let base = PathBuf::from(env::var_os("LOCALAPPDATA").context("Нет LOCALAPPDATA")?)
-                .join("SmsToEmail");
-            let path = base.join("profile.json");
-            let profile: Value = if path.try_exists()? {
-                storage::json_file(&path)?
-            } else {
-                json!({})
-            };
+            let path = profile_path()?;
+            let profile = read_profile(&path)?;
             let root = profile["directory"]
                 .as_str()
                 .map(PathBuf::from)
-                .unwrap_or_else(|| base.join("data"));
+                .unwrap_or_else(|| path.with_file_name("data"));
             ensure!(root.is_absolute(), "Проверьте папку в profile.json");
             let monitor = profile["monitor"] == true;
             (
@@ -193,6 +251,7 @@ impl App {
                 Some(path),
                 profile["enabled"] == true && !monitor,
                 monitor,
+                Language::from_code(profile["language"].as_str()),
             )
         };
         let mut app = Self {
@@ -202,6 +261,7 @@ impl App {
             tray: tray::Tray::new(hwnd),
             root,
             profile,
+            language,
             monitor,
             cfg: Value::Null,
             saved: false,
@@ -218,19 +278,12 @@ impl App {
             problem: String::new(),
             events: VecDeque::new(),
         };
-        for (i, label) in ["Сводка", "Настройки", "События", "Данные"]
-            .iter()
-            .enumerate()
-        {
-            app.button(
-                0,
-                HOME + i as u32,
-                label,
-                [11, 104 + i as i32 * 48, 180, 42],
-            )?;
+        for (i, id) in [HOME, SETTINGS, EVENTS, DATA].into_iter().enumerate() {
+            app.button(0, id, [11, 104 + i as i32 * 48, 180, 42])?;
         }
-        app.button(0, OPEN_ARCHIVE, "Архив SMS", [11, 449, 180, 42])?;
-        app.button(HOME, TOGGLE, "Начать приём", [657, 23, 175, 40])?;
+        app.button(0, LANGUAGE, [11, 372, 180, 42])?;
+        app.button(0, OPEN_ARCHIVE, [11, 449, 180, 42])?;
+        app.button(HOME, TOGGLE, [657, 23, 175, 40])?;
         for (i, rect) in [
             [250, 118, 423, 30],
             [250, 185, 428, 30],
@@ -246,44 +299,28 @@ impl App {
         {
             app.edit(SETTINGS, MODEM + i as u32, rect, matches!(i, 4 | 6))?;
         }
-        app.button(SETTINGS, PORTS, "Выбрать", [688, 117, 124, 32])?;
-        app.button(
-            SETTINGS,
-            ARCHIVE_ONLY,
-            "Только архив, без отправки",
-            [230, 455, 301, 32],
-        )?;
-        app.button(SETTINGS, USB, "Восстановление USB", [551, 455, 280, 32])?;
-        app.button(SETTINGS, SAVE, "Сохранить", [667, 497, 165, 40])?;
-        app.button(
-            EVENTS,
-            OPEN_FOLDER,
-            "Открыть папку данных",
-            [610, 509, 222, 38],
-        )?;
+        app.button(SETTINGS, PORTS, [688, 117, 124, 32])?;
+        app.button(SETTINGS, ARCHIVE_ONLY, [230, 455, 301, 32])?;
+        app.button(SETTINGS, USB, [551, 455, 280, 32])?;
+        app.button(SETTINGS, SAVE, [667, 497, 165, 40])?;
+        app.button(EVENTS, OPEN_FOLDER, [610, 509, 222, 38])?;
         app.edit(DATA, DIRECTORY, [250, 150, 454, 31], false)?;
-        app.button(DATA, PICK_DIR, "Обзор…", [715, 150, 97, 32])?;
-        app.button(DATA, APPLY_DIR, "Выбрать папку", [649, 218, 163, 36])?;
-        app.button(
-            DATA,
-            AUTORUN,
-            "Запускать в трее при входе в Windows",
-            [250, 340, 540, 32],
-        )?;
-        app.button(DATA, CHECK, "Проверить настройки", [230, 493, 235, 40])?;
+        app.button(DATA, PICK_DIR, [715, 150, 97, 32])?;
+        app.button(DATA, APPLY_DIR, [649, 218, 163, 36])?;
+        app.button(DATA, AUTORUN, [250, 340, 540, 32])?;
+        app.button(DATA, CHECK, [230, 493, 235, 40])?;
         app.reload();
         app.layout();
         Ok((app, resume))
     }
-    unsafe fn button(&mut self, page: u32, id: u32, label: &str, rect: [i32; 4]) -> Result<()> {
-        self.control(page, id, rect, label, BS_OWNERDRAW as u32, false)
+    unsafe fn button(&mut self, page: u32, id: u32, rect: [i32; 4]) -> Result<()> {
+        self.control(page, id, rect, BS_OWNERDRAW as u32, false)
     }
     unsafe fn edit(&mut self, page: u32, id: u32, rect: [i32; 4], secret: bool) -> Result<()> {
         self.control(
             page,
             id,
             rect,
-            "",
             (ES_AUTOHSCROLL | if secret { ES_PASSWORD } else { 0 }) as u32,
             true,
         )
@@ -293,7 +330,6 @@ impl App {
         page: u32,
         id: u32,
         r: [i32; 4],
-        label: &str,
         style: u32,
         edit: bool,
     ) -> Result<()> {
@@ -301,7 +337,7 @@ impl App {
         let child = CreateWindowExW(
             if edit { WS_EX_CLIENTEDGE } else { 0 },
             if edit { w!("EDIT") } else { w!("BUTTON") },
-            wide(label).as_ptr(),
+            w!(""),
             WS_CHILD | WS_TABSTOP | style,
             x,
             y,
@@ -321,9 +357,12 @@ impl App {
         self.children.push((child, id, page));
         Ok(())
     }
-    fn event(&mut self, text: &str) {
-        self.events
-            .push_back((chrono::Local::now().format("%T").to_string(), text.into()));
+    fn event(&mut self, ru: &str, en: &str) {
+        self.events.push_back((
+            chrono::Local::now().format("%T").to_string(),
+            ru.into(),
+            en.into(),
+        ));
         if self.events.len() > 10 {
             self.events.pop_front();
         }
@@ -338,36 +377,53 @@ impl App {
             _ => empty.into(),
         }
     }
-    fn health(&self) -> (String, String, u32) {
+    fn health(&self, language: Language) -> (String, String, u32) {
+        let tr = |ru, en| language.text(ru, en);
         let first = |s: &str, t: &str, c| (s.to_string(), t.to_string(), c);
         if self.stopping {
             return first(
-                "Завершение работы",
-                "Заканчиваем текущую операцию и сохраняем очередь",
+                tr("Завершение работы", "Stopping"),
+                tr(
+                    "Заканчиваем текущую операцию и сохраняем очередь",
+                    "Finishing the current operation and saving the queue.",
+                ),
                 AMBER,
             );
         }
         if !self.problem.is_empty() {
-            return first("Требуется внимание", &self.problem, RED);
+            return first(
+                tr("Требуется внимание", "Attention required"),
+                &language.diagnostic(&self.problem),
+                RED,
+            );
         }
         if self.monitor && self.status.is_null() {
             return first(
-                "Нет свежего статуса шлюза",
-                "Проверьте фоновый запуск в планировщике Windows.",
+                tr("Нет свежего статуса шлюза", "Gateway status is stale"),
+                tr(
+                    "Проверьте фоновый запуск в планировщике Windows.",
+                    "Check the background task in Windows Task Scheduler.",
+                ),
                 AMBER,
             );
         }
         if self.worker.is_none() && !self.monitor {
             if !self.configured() {
                 return first(
-                    "Настройте приём SMS",
-                    "Выберите модем и способ доставки в разделе «Настройки».",
+                    tr("Настройте приём SMS", "Set up SMS reception"),
+                    tr(
+                        "Выберите модем и способ доставки в разделе «Настройки».",
+                        "Choose a modem and delivery options in Settings.",
+                    ),
                     IDLE,
                 );
             }
             return first(
-                "Приём выключен",
-                "Настройки сохранены. Для запуска нажмите «Начать приём».",
+                tr("Приём выключен", "Reception is off"),
+                tr(
+                    "Настройки сохранены. Для запуска нажмите «Начать приём».",
+                    "Settings saved. Select Start reception to begin.",
+                ),
                 IDLE,
             );
         }
@@ -375,39 +431,68 @@ impl App {
         let problem = self.status["Problems"].get(0).and_then(Value::as_str);
         match self.status["Modem"]["State"].as_str() {
             Some("state-blocked") => first(
-                "Не удалось сохранить очередь",
-                "Приём приостановлен. Через 15 секунд программа повторит запись.",
+                tr("Не удалось сохранить очередь", "Could not save the queue"),
+                tr(
+                    "Приём приостановлен. Через 15 секунд программа повторит запись.",
+                    "Reception is paused. The gateway will retry in 15 seconds.",
+                ),
                 RED,
             ),
             Some("ok") => {
                 if let Some(p) = problem {
-                    first("Требуется внимание", p, AMBER)
+                    first(
+                        tr("Требуется внимание", "Attention required"),
+                        &language.diagnostic(p),
+                        AMBER,
+                    )
                 } else {
                     first(
-                        "Шлюз работает",
-                        &format!("{port}   •   Модем отвечает, интервал опроса 15 секунд"),
+                        tr("Шлюз работает", "Gateway is running"),
+                        &format!(
+                            "{port}   •   {}",
+                            tr(
+                                "Модем отвечает, интервал опроса 15 секунд",
+                                "Modem responding. Polling every 15 seconds.",
+                            )
+                        ),
                         GREEN,
                     )
                 }
             }
             Some("missing") => first(
-                "Модем не найден",
-                "Проверьте подключение и имя порта. Поиск продолжится автоматически.",
+                tr("Модем не найден", "Modem not found"),
+                tr(
+                    "Проверьте подключение и имя порта. Поиск продолжится автоматически.",
+                    "Check the connection and port name. The gateway will keep looking.",
+                ),
                 AMBER,
             ),
             Some("open-failed") => first(
-                "Порт недоступен",
-                &format!("Проверьте, не занят ли {port} другой программой."),
+                tr("Порт недоступен", "Port unavailable"),
+                &match language {
+                    Language::Russian => {
+                        format!("Проверьте, не занят ли {port} другой программой.")
+                    }
+                    Language::English => {
+                        format!("Check whether another application is using {port}.")
+                    }
+                },
                 RED,
             ),
             Some(_) => first(
-                "Нет ответа модема",
-                "Проверьте соединение. Опрос продолжится автоматически.",
+                tr("Нет ответа модема", "Modem is not responding"),
+                tr(
+                    "Проверьте соединение. Опрос продолжится автоматически.",
+                    "Check the connection. Polling will continue automatically.",
+                ),
                 AMBER,
             ),
             None => first(
-                "Подключение",
-                "Проверяем настройки и опрашиваем модем…",
+                tr("Подключение", "Connecting"),
+                tr(
+                    "Проверяем настройки и опрашиваем модем…",
+                    "Checking settings and polling the modem…",
+                ),
                 IDLE,
             ),
         }
@@ -442,21 +527,38 @@ impl App {
         self.set(DIRECTORY, &self.root.to_string_lossy());
     }
     unsafe fn layout(&self) {
+        let tr = |ru, en| self.language.text(ru, en);
         let idle = self.worker.is_none();
         let editable = idle && !self.monitor;
-        self.set(
-            TOGGLE,
-            if self.stopping {
-                "Остановка…"
-            } else if !idle {
-                "Остановить"
-            } else if !self.configured() {
-                "Настроить"
-            } else {
-                "Начать приём"
-            },
-        );
         for &(child, id, page) in &self.children {
+            let label = match id {
+                HOME => tr("Сводка", "Overview"),
+                SETTINGS => tr("Настройки", "Settings"),
+                EVENTS => tr("События", "Events"),
+                DATA => tr("Данные", "Data"),
+                LANGUAGE => tr("English", "Русский"),
+                OPEN_ARCHIVE => tr("Архив SMS", "SMS archive"),
+                TOGGLE if self.stopping => tr("Остановка…", "Stopping…"),
+                TOGGLE if !idle => tr("Остановить", "Stop"),
+                TOGGLE if !self.configured() => tr("Настроить", "Set up"),
+                TOGGLE => tr("Начать приём", "Start reception"),
+                PORTS => tr("Выбрать", "Choose"),
+                ARCHIVE_ONLY => tr("Только архив, без отправки", "Archive only, no forwarding"),
+                USB => tr("Восстановление USB", "USB recovery"),
+                SAVE => tr("Сохранить", "Save"),
+                OPEN_FOLDER => tr("Открыть папку данных", "Open data folder"),
+                PICK_DIR => tr("Обзор…", "Browse…"),
+                APPLY_DIR => tr("Выбрать папку", "Use folder"),
+                AUTORUN => tr(
+                    "Запускать в трее при входе в Windows",
+                    "Start in the tray at Windows sign-in",
+                ),
+                CHECK => tr("Проверить настройки", "Check settings"),
+                _ => "",
+            };
+            if !label.is_empty() {
+                SetWindowTextW(child, wide(label).as_ptr());
+            }
             let enabled = match id {
                 DIRECTORY | PICK_DIR | APPLY_DIR => editable && self.profile.is_some(),
                 AUTORUN => self.profile.is_some(),
@@ -480,12 +582,10 @@ impl App {
     }
     fn remember(&self, dir: &Path, enabled: bool) -> Result<()> {
         if let Some(path) = &self.profile {
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            storage::atomic(
-                path,
-                &serde_json::to_vec(&json!({"directory":dir,"enabled":enabled}))?,
-                None,
-            )?;
+            update_profile(path, |profile| {
+                profile["directory"] = json!(dir);
+                profile["enabled"] = json!(enabled);
+            })?;
         }
         Ok(())
     }
@@ -499,7 +599,12 @@ impl App {
                 val.trim().to_owned()
             };
             new[key] = if *key == "mail_port" && !val.is_empty() {
-                json!(val.parse::<u16>().context("Проверьте номер порта")?)
+                json!(
+                    val.parse::<u16>().context(
+                        self.language
+                            .text("Проверьте номер порта", "Check the port number")
+                    )?
+                )
             } else {
                 json!(val)
             };
@@ -511,10 +616,12 @@ impl App {
         self.cfg = new;
         self.problem.clear();
         self.page = HOME;
-        self.event("Настройки сохранены");
+        self.event("Настройки сохранены", "Settings saved");
         Ok(())
     }
     unsafe fn start(&mut self, auto: bool) -> Result<()> {
+        let language = self.language;
+        let tr = |ru, en| language.text(ru, en);
         if !self.configured() {
             self.page = SETTINGS;
             bail!("Сначала сохраните настройки приёма SMS")
@@ -523,22 +630,40 @@ impl App {
         if !auto {
             ensure!(
                 self.cfg == config::load(&self.root)?,
-                "Настройки изменились на диске. Откройте программу заново"
+                "{}",
+                tr(
+                    "Настройки изменились на диске. Откройте программу заново",
+                    "The settings changed on disk. Reopen the application",
+                )
             );
             let warn = if self.cfg["archive_only"] == true {
-                "SMS будут сохранены в архив без отправки."
+                tr(
+                    "SMS будут сохранены в архив без отправки.",
+                    "SMS will be saved to the archive without forwarding.",
+                )
             } else {
-                "Уведомления будут отправлены настроенным получателям, включая задания из очереди."
+                tr(
+                    "Уведомления будут отправлены настроенным получателям, включая задания из очереди.",
+                    "Notifications, including queued jobs, will be sent to the configured recipients.",
+                )
             };
             let resume = if self.profile.is_some() {
-                " При следующем запуске приём возобновится автоматически."
+                tr(
+                    " При следующем запуске приём возобновится автоматически.",
+                    " Reception will resume automatically the next time the application starts.",
+                )
             } else {
                 ""
             };
             if alert(
                 self.hwnd,
                 &format!(
-                    "{warn}\n\nПосле записи на диск SMS удаляются из памяти модема.{resume}\n\nВключить приём?"
+                    "{warn}\n\n{}{resume}\n\n{}",
+                    tr(
+                        "После записи на диск SMS удаляются из памяти модема.",
+                        "SMS are deleted from the modem after they are saved to disk.",
+                    ),
+                    tr("Включить приём?", "Start reception?"),
                 ),
                 MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2,
             ) != IDYES
@@ -550,14 +675,15 @@ impl App {
         self.status = Value::Null;
         self.problem.clear();
         self.worker = Some(Worker::start(self.root.clone()));
-        self.event("Запуск приёма");
+        self.event("Запуск приёма", "Starting reception");
         Ok(())
     }
     unsafe fn refresh(&mut self, restart: bool) {
-        let (label, hint, c) = self.health();
+        let (label, hint, c) = self.health(self.language);
         let tip = format!(
-            "SMS to Email • {label}\n{hint}\nВ очереди   {}",
-            self.field("/Notifications/Queued", "—")
+            "SMS to Email • {label}\n{}   {}\n{hint}",
+            self.language.text("В очереди", "Queued"),
+            self.field("/Notifications/Queued", "—"),
         );
         if !self.tray.refresh(tip, c, restart) && IsWindowVisible(self.hwnd) == 0 {
             ShowWindow(self.hwnd, SW_SHOW);
@@ -569,11 +695,12 @@ impl App {
         if self.monitor {
             let status = self.read_status();
             if status != self.status {
-                let before = self.health();
+                let before = self.health(Language::Russian);
                 self.status = status;
-                let (title, details, _) = self.health();
+                let (title, details, _) = self.health(Language::Russian);
                 if before.0 != title || before.1 != details {
-                    self.event(&title);
+                    let (english, _, _) = self.health(Language::English);
+                    self.event(&title, &english);
                 }
                 changed = true;
             }
@@ -582,7 +709,7 @@ impl App {
             let finished = worker.finished();
             let reports: Vec<_> = worker.reports.try_iter().collect();
             for result in reports {
-                let before = self.health();
+                let before = self.health(Language::Russian);
                 match result {
                     Ok(status) => {
                         if self.remember_start && !self.stopping {
@@ -595,11 +722,12 @@ impl App {
                     }
                     Err(e) => self.problem = e,
                 }
-                let (title, details, _) = self.health();
+                let (title, details, _) = self.health(Language::Russian);
                 if before.0 != title || before.1 != details {
-                    self.event(&title);
+                    let (english, english_details, _) = self.health(Language::English);
+                    self.event(&title, &english);
                     if title == "Требуется внимание" {
-                        self.event(&details)
+                        self.event(&details, &english_details)
                     }
                 }
                 changed = true;
@@ -610,7 +738,7 @@ impl App {
                 }
                 self.worker = None;
                 self.stopping = false;
-                self.event("Приём остановлен");
+                self.event("Приём остановлен", "Reception stopped");
                 if self.quitting {
                     DestroyWindow(self.hwnd);
                     return;
@@ -624,9 +752,14 @@ impl App {
         }
     }
     unsafe fn open(&self, target: &Path) -> Result<()> {
+        let tr = |ru, en| self.language.text(ru, en);
         ensure!(
             target.exists(),
-            "Архивы и рабочие папки появятся после первого запуска приёма"
+            "{}",
+            tr(
+                "Архивы и рабочие папки появятся после первого запуска приёма",
+                "Archives and working folders are created when reception first starts",
+            )
         );
         let res = ShellExecuteW(
             self.hwnd,
@@ -638,11 +771,17 @@ impl App {
         );
         ensure!(
             res as isize > 32,
-            "Windows не удалось открыть файл или папку"
+            "{}",
+            tr(
+                "Windows не удалось открыть файл или папку",
+                "Windows could not open the file or folder",
+            )
         );
         Ok(())
     }
     unsafe fn command(&mut self, id: u32) -> Result<()> {
+        let language = self.language;
+        let tr = |ru, en| language.text(ru, en);
         if self.monitor
             && matches!(
                 id,
@@ -655,6 +794,13 @@ impl App {
             HOME | SETTINGS | EVENTS | DATA => {
                 self.page = id;
                 show(self.hwnd)
+            }
+            LANGUAGE => {
+                let next = language.other();
+                if let Some(path) = &self.profile {
+                    update_profile(path, |profile| profile["language"] = json!(next.code()))?;
+                }
+                self.language = next;
             }
             OPEN_ARCHIVE => self.open(&self.root.join("archive/index.html"))?,
             OPEN_FOLDER => self.open(&self.root)?,
@@ -675,7 +821,13 @@ impl App {
             PORTS => {
                 let list = modem::ports();
                 if list.is_empty() {
-                    bail!("Нет доступных COM-портов. Можно ввести имя вручную.")
+                    bail!(
+                        "{}",
+                        tr(
+                            "Нет доступных COM-портов. Можно ввести имя вручную.",
+                            "No COM ports are available. You can enter a name manually.",
+                        )
+                    )
                 }
                 let menu = CreatePopupMenu();
                 for (i, (port, name, _)) in list.iter().enumerate() {
@@ -707,7 +859,10 @@ impl App {
                 if self.usb
                     || alert(
                         self.hwnd,
-                        "При сбоях программа сможет искать устройства и перезапускать модем HUAWEI и его USB-хаб. Соседние устройства могут временно отключиться. Для восстановления нужны права администратора.\n\nРазрешить восстановление?",
+                        tr(
+                            "При сбоях программа сможет искать устройства и перезапускать модем HUAWEI и его USB-хаб. Соседние устройства могут временно отключиться. Для восстановления нужны права администратора.\n\nРазрешить восстановление?",
+                            "If the modem fails, the application can scan for devices and restart the HUAWEI modem and its USB hub. Other devices on that hub may disconnect temporarily. Recovery requires administrator privileges.\n\nEnable USB recovery?",
+                        ),
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
                     ) == IDYES
                 {
@@ -715,7 +870,7 @@ impl App {
                 }
             }
             AUTORUN => {
-                set_autorun(!self.autorun)?;
+                set_autorun(!self.autorun, self.language)?;
                 self.autorun = !self.autorun
             }
             SAVE if self.worker.is_none() => self.save()?,
@@ -723,14 +878,21 @@ impl App {
                 gateway::diagnose(&self.root)?;
                 alert(
                     self.hwnd,
-                    "Настройки и состояние проверены. Модем и сеть не использовались.",
+                    tr(
+                        "Настройки и состояние проверены. Модем и сеть не использовались.",
+                        "Settings and saved state passed the offline check.",
+                    ),
                     MB_ICONINFORMATION,
                 );
             }
             PICK_DIR => {
+                let title = wide(tr(
+                    "Выберите закрытую папку данных",
+                    "Choose a private data folder",
+                ));
                 let info = BROWSEINFOW {
                     hwndOwner: self.hwnd,
-                    lpszTitle: w!("Выберите закрытую папку данных"),
+                    lpszTitle: title.as_ptr(),
                     ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
                     ..Default::default()
                 };
@@ -756,14 +918,17 @@ impl App {
                 self.root = path;
                 self.reload();
                 self.page = SETTINGS;
-                self.event("Выбрана папка данных");
+                self.event("Выбрана папка данных", "Data folder selected");
             }
             QUIT => {
                 if let Some(w) = &self.worker {
                     if self.stopping
                         || alert(
                             self.hwnd,
-                            "Приём SMS остановится до следующего запуска. Выйти?",
+                            tr(
+                                "Приём SMS остановится до следующего запуска. Выйти?",
+                                "SMS reception will stop until the next launch. Exit?",
+                            ),
                             MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
                         ) == IDYES
                     {
@@ -839,9 +1004,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                         WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                             PostMessageW(hwnd, ACTION, HOME as usize, 0);
                         }
-                        WM_RBUTTONUP | WM_CONTEXTMENU => {
-                            tray::popup(hwnd, (!app.monitor).then_some(app.worker.is_some()))
-                        }
+                        WM_RBUTTONUP | WM_CONTEXTMENU => tray::popup(
+                            hwnd,
+                            (!app.monitor).then_some(app.worker.is_some()),
+                            app.language,
+                        ),
                         _ => (),
                     }
                     return 0;
@@ -849,7 +1016,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 ACTION => {
                     if let Err(e) = app.command(w as u32) {
                         show(hwnd);
-                        alert(hwnd, &e.to_string(), MB_ICONWARNING);
+                        alert(
+                            hwnd,
+                            &app.language.diagnostic(&e.to_string()),
+                            MB_ICONWARNING,
+                        );
                     }
                     if IsWindow(hwnd) != 0 {
                         app.layout();

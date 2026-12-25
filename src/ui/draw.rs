@@ -129,6 +129,7 @@ impl Canvas<'_> {
     }
     unsafe fn background(&self) {
         let app = self.app;
+        let tr = |ru, en| app.language.text(ru, en);
         self.fill(self.rect(0, 0, WIDTH, HEIGHT), BG);
         self.fill(self.rect(0, 0, 202, HEIGHT), NAV);
         DrawIconEx(
@@ -149,29 +150,36 @@ impl Canvas<'_> {
             24,
             519,
             165,
-            &format!("Версия  {}", crate::VERSION),
+            &format!("{}  {}", tr("Версия", "Version"), crate::VERSION),
             0,
             0xacc4d5,
         );
         let title = match app.page {
-            SETTINGS => "Настройки",
-            DATA => "Данные и запуск",
-            EVENTS => "Журнал событий",
-            _ => "Сводка",
+            SETTINGS => tr("Настройки", "Settings"),
+            DATA => tr("Данные и запуск", "Data and startup"),
+            EVENTS => tr("Журнал событий", "Event log"),
+            _ => tr("Сводка", "Overview"),
         };
         self.text(232, 23, 400, title, 4, INK);
         match app.page {
             SETTINGS => {
                 self.panel(230, 81, 602, 363, WHITE);
                 for (x, y, label) in [
-                    (250, 96, "Модем или COM-порт"),
-                    (250, 163, "Сервер SMTP"),
-                    (695, 163, "Порт"),
-                    (250, 230, "Логин"),
-                    (543, 230, "Пароль"),
-                    (250, 297, "Получатели почты через запятую"),
-                    (250, 364, "Токен бота Telegram"),
-                    (597, 364, "ID чата"),
+                    (250, 96, tr("Модем или COM-порт", "Modem or COM port")),
+                    (250, 163, tr("Сервер SMTP", "SMTP server")),
+                    (695, 163, tr("Порт", "Port")),
+                    (250, 230, tr("Логин", "Username")),
+                    (543, 230, tr("Пароль", "Password")),
+                    (
+                        250,
+                        297,
+                        tr(
+                            "Получатели почты через запятую",
+                            "Email recipients, comma-separated",
+                        ),
+                    ),
+                    (250, 364, tr("Токен бота Telegram", "Telegram bot token")),
+                    (597, 364, tr("ID чата", "Chat ID")),
                 ] {
                     self.text(x, y, 350, label, 6, GRAY)
                 }
@@ -180,11 +188,20 @@ impl Canvas<'_> {
                     507,
                     418,
                     if app.monitor {
-                        "Настройки используются фоновым шлюзом."
+                        tr(
+                            "Настройки используются фоновым шлюзом.",
+                            "The background gateway uses these settings.",
+                        )
                     } else if app.worker.is_some() {
-                        "Чтобы изменить настройки, остановите приём."
+                        tr(
+                            "Чтобы изменить настройки, остановите приём.",
+                            "Stop reception to change these settings.",
+                        )
                     } else {
-                        "Почта и Telegram работают независимо."
+                        tr(
+                            "Почта и Telegram работают независимо.",
+                            "Email and Telegram work independently.",
+                        )
                     },
                     0,
                     GRAY,
@@ -192,12 +209,15 @@ impl Canvas<'_> {
             }
             DATA => {
                 self.panel(230, 81, 602, 192, WHITE);
-                self.text(250, 98, 550, "Папка данных", 2, INK);
+                self.text(250, 98, 550, tr("Папка данных", "Data folder"), 2, INK);
                 self.text(
                     250,
                     125,
                     555,
-                    "Здесь хранятся config.json, архивы, журнал и очередь сообщений.",
+                    tr(
+                        "Здесь хранятся config.json, архивы, журнал и очередь сообщений.",
+                        "Contains config.json, archives, logs and the message queue.",
+                    ),
                     0,
                     GRAY,
                 );
@@ -205,20 +225,36 @@ impl Canvas<'_> {
                     250,
                     187,
                     555,
-                    "Укажите закрытую папку. Настройки и архивы останутся в ней после удаления.",
+                    tr(
+                        "Укажите закрытую папку. Настройки и архивы останутся в ней после удаления.",
+                        "Choose a private folder. Settings and archives remain after uninstalling.",
+                    ),
                     0,
                     GRAY,
                 );
                 self.panel(230, 291, 602, 139, WHITE);
-                self.text(250, 306, 518, "Запуск Windows", 2, INK);
+                self.text(
+                    250,
+                    306,
+                    518,
+                    tr("Запуск Windows", "Windows startup"),
+                    2,
+                    INK,
+                );
                 self.text(
                     250,
                     379,
                     551,
                     if app.monitor {
-                        "При входе откроется значок состояния фонового шлюза."
+                        tr(
+                            "При входе откроется значок состояния фонового шлюза.",
+                            "The tray icon shows the background gateway status after sign-in.",
+                        )
                     } else {
-                        "При входе программа возобновит приём, если вы включили его ранее."
+                        tr(
+                            "При входе программа возобновит приём, если вы включили его ранее.",
+                            "Reception resumes at sign-in if you previously enabled it.",
+                        )
                     },
                     0,
                     GRAY,
@@ -227,7 +263,10 @@ impl Canvas<'_> {
                     250,
                     399,
                     551,
-                    "Для работы до входа в систему доступен режим --headless.",
+                    tr(
+                        "Для работы до входа в систему доступен режим --headless.",
+                        "Use --headless to run before sign-in.",
+                    ),
                     0,
                     GRAY,
                 );
@@ -235,7 +274,10 @@ impl Canvas<'_> {
                     231,
                     457,
                     590,
-                    "Проверка читает настройки и очередь без подключения к модему или сети.",
+                    tr(
+                        "Проверка читает настройки и очередь без подключения к модему или сети.",
+                        "The check reads settings and the queue without using the modem or network.",
+                    ),
                     0,
                     GRAY,
                 );
@@ -245,23 +287,40 @@ impl Canvas<'_> {
                     231,
                     64,
                     600,
-                    "События текущего запуска. Тексты SMS и адреса получателей скрыты.",
+                    tr(
+                        "События текущего запуска. Тексты SMS и адреса получателей скрыты.",
+                        "Events from this session. SMS content and recipient addresses are hidden.",
+                    ),
                     0,
                     GRAY,
                 );
                 self.panel(230, 100, 602, 399, WHITE);
                 if app.events.is_empty() {
-                    self.text(250, 122, 550, "Событий пока нет", 1, GRAY)
+                    self.text(
+                        250,
+                        122,
+                        550,
+                        tr("Событий пока нет", "No events yet"),
+                        1,
+                        GRAY,
+                    )
                 }
-                for (i, (time, msg)) in app.events.iter().rev().take(10).enumerate() {
+                for (i, (time, ru, en)) in app.events.iter().rev().take(10).enumerate() {
                     let y = 110 + 39 * i as i32;
                     if i > 0 {
                         self.fill(self.rect(249, y - 4, 560, 1), BG)
                     }
                     self.text(250, y + 5, 78, time, 0, GRAY);
-                    self.text(332, y + 3, 477, msg, 1, INK);
+                    self.text(332, y + 3, 477, tr(ru, en), 1, INK);
                 }
-                self.text(231, 519, 380, "Последние 10 событий", 0, GRAY);
+                self.text(
+                    231,
+                    519,
+                    380,
+                    tr("Последние 10 событий", "Last 10 events"),
+                    0,
+                    GRAY,
+                );
             }
             _ => self.dashboard(),
         }
@@ -269,34 +328,53 @@ impl Canvas<'_> {
 
     unsafe fn dashboard(&self) {
         let app = self.app;
-        let (label, hint, c) = app.health();
+        let tr = |ru, en| app.language.text(ru, en);
+        let (label, hint, c) = app.health(app.language);
         self.panel(230, 81, 602, 106, WHITE);
         self.panel(251, 104, 14, 14, c);
         self.text(277, 96, 531, &label, 3, INK);
         self.text(251, 132, 558, &hint, 1, GRAY);
         let get = |key: &str| app.field(key, "—");
         let s = &app.status;
+        let memory = tr("Память модема", "Modem storage");
         let details = if s["Modem"]["MemoryTotal"].is_number() {
             format!(
-                "Память модема   {} из {}",
+                "{memory}   {} {} {}",
                 get("/Modem/MemoryUsed"),
+                tr("из", "of"),
                 get("/Modem/MemoryTotal")
             )
         } else {
-            "Память модема   —".into()
+            format!("{memory}   —")
         };
         self.text(251, 159, 308, &details, 0, GRAY);
         self.label(
             self.rect(534, 159, 276, 18),
-            &format!("Последняя SMS   {}", get("/LastSmsAt")),
+            &format!(
+                "{}   {}",
+                tr("Последняя SMS", "Last SMS"),
+                get("/LastSmsAt")
+            ),
             0,
             GRAY,
             DT_RIGHT,
         );
         for (i, (text, key, icon)) in [
-            ("Ожидают частей", "/Pending/Count", "\u{e823}"),
-            ("В очереди", "/Notifications/Queued", "\u{e715}"),
-            ("Не доставлено", "/Notifications/Failed", "\u{e7ba}"),
+            (
+                tr("Ожидают частей", "Awaiting parts"),
+                "/Pending/Count",
+                "\u{e823}",
+            ),
+            (
+                tr("В очереди", "Queued"),
+                "/Notifications/Queued",
+                "\u{e715}",
+            ),
+            (
+                tr("Не доставлено", "Delivery failed"),
+                "/Notifications/Failed",
+                "\u{e7ba}",
+            ),
         ]
         .iter()
         .enumerate()
@@ -313,11 +391,28 @@ impl Canvas<'_> {
             self.text(x + 144, 251, 30, icon, 5, col);
         }
         self.panel(230, 315, 602, 184, WHITE);
-        self.text(250, 330, 350, "Каналы доставки", 3, INK);
+        self.text(
+            250,
+            330,
+            350,
+            tr("Каналы доставки", "Delivery channels"),
+            3,
+            INK,
+        );
         let only = app.cfg["archive_only"] == true;
         for (i, (title, icon, key, ready)) in [
-            ("Электронная почта", "\u{e715}", "mail_srv", "SMTP"),
-            ("Telegram", "\u{e724}", "telegram_bot_token", "Бот"),
+            (
+                tr("Электронная почта", "Email"),
+                "\u{e715}",
+                "mail_srv",
+                tr("SMTP настроен", "SMTP configured"),
+            ),
+            (
+                "Telegram",
+                "\u{e724}",
+                "telegram_bot_token",
+                tr("Бот настроен", "Bot configured"),
+            ),
         ]
         .iter()
         .enumerate()
@@ -328,23 +423,25 @@ impl Canvas<'_> {
             self.text(292, y + 11, 270, title, 2, INK);
             let set = !config::field(&app.cfg, key).is_empty() && app.cfg[*key] != "YOUR_BOT_TOKEN";
             let (state, col) = if !app.configured() {
-                ("Не настроено".into(), GRAY)
+                (tr("Не настроено", "Not configured"), GRAY)
             } else if only {
-                ("Только архив".into(), GRAY)
+                (tr("Только архив", "Archive only"), GRAY)
             } else if set {
-                (format!("{ready} настроен"), TEAL)
+                (*ready, TEAL)
             } else {
-                ("Отключено".into(), GRAY)
+                (tr("Отключено", "Disabled"), GRAY)
             };
-            self.label(self.rect(593, y + 11, 213, 22), &state, 1, col, DT_RIGHT);
+            self.label(self.rect(593, y + 11, 213, 22), state, 1, col, DT_RIGHT);
         }
         self.text(
             231,
             520,
             600,
             &format!(
-                "Последний опрос   {}       •       В обработке   {}",
+                "{}   {}       •       {}   {}",
+                tr("Последний опрос", "Last poll"),
                 get("/Modem/LastOkAt"),
+                tr("В обработке", "Processing"),
                 get("/Outbox/Count")
             ),
             0,
@@ -378,12 +475,16 @@ pub unsafe fn button(app: &App, d: &DRAWITEMSTRUCT) {
     let pressed = d.itemState & ODS_SELECTED != 0;
     let disabled = d.itemState & ODS_DISABLED != 0;
     let label = control_text(d.hwndItem);
-    if matches!(id, HOME | SETTINGS | EVENTS | DATA | OPEN_ARCHIVE) {
+    if matches!(
+        id,
+        HOME | SETTINGS | EVENTS | DATA | OPEN_ARCHIVE | LANGUAGE
+    ) {
         let icon = match id {
             HOME => "\u{e80f}",
             SETTINGS => "\u{e713}",
             EVENTS => "\u{e81c}",
             DATA => "\u{e8b7}",
+            LANGUAGE => "\u{e774}",
             _ => "\u{e8a7}",
         };
         cv.fill(d.rcItem, NAV);

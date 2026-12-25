@@ -58,12 +58,14 @@ Open any image at full size. The [full gallery](docs/screenshots/README.md) also
 
 ### Install on Windows x64
 
-1. Run `SmsToEmail-1.0.0-Setup-x64.exe` for a per-user installation or open the standalone `SmsToEmail.exe`. Install the HUAWEI E173 driver separately.
-2. To migrate, select a private copy of the previous gateway data under **Данные** (Data). Include `config.json`, any `site.json`, `archive`, `check` and `log`. A new installation creates its working files on first use.
-3. In **Настройки** (Settings), choose a port or leave the modem name pattern. Select archive-only mode or configure email, Telegram or both. Save and use the offline check under **Данные**.
-4. Review the recipients and outstanding jobs. Stop the previous gateway during an agreed maintenance window. **Начать приём** starts polling, sends queued notifications and removes saved messages from the modem.
+The installer offers English and Russian. In the application, select **English** in the sidebar to switch the window and tray immediately. Select **Русский** to switch back. The application remembers your choice in your Windows profile.
 
-Closing the window keeps the application in the tray. Click **Остановить** to stop reception and prevent automatic resumption. Exit from the tray menu.
+1. Run `SmsToEmail-<version>-Setup-x64.exe` for a per-user installation or open the standalone `SmsToEmail.exe`. Install the HUAWEI E173 driver separately.
+2. To migrate, select a private copy of the previous gateway data under **Data**. Include `config.json`, any `site.json`, `archive`, `check` and `log`. A new installation creates its working files on first use.
+3. In **Settings**, choose a port or leave the modem name pattern. Select archive-only mode or configure email, Telegram or both. Save and select **Data → Check settings** to run the offline check.
+4. Review the recipients and outstanding jobs. Stop the previous gateway during an agreed maintenance window. **Start reception** starts polling, sends queued notifications and removes saved messages from the modem.
+
+Closing the window keeps the application in the tray. Click **Stop** to stop reception and prevent automatic resumption. Exit from the tray menu.
 
 ### Build
 

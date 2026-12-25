@@ -121,25 +121,26 @@ unsafe fn status_icon(colour: u32) -> HICON {
     icon
 }
 
-pub unsafe fn popup(hwnd: HWND, running: Option<bool>) {
+pub unsafe fn popup(hwnd: HWND, running: Option<bool>, language: Language) {
+    let tr = |ru, en| language.text(ru, en);
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return;
     }
     for (id, label) in [
-        (HOME, "Открыть сводку"),
-        (SETTINGS, "Настройки"),
-        (OPEN_ARCHIVE, "Архив SMS"),
+        (HOME, tr("Открыть сводку", "Open overview")),
+        (SETTINGS, tr("Настройки", "Settings")),
+        (OPEN_ARCHIVE, tr("Архив SMS", "SMS archive")),
         (
             TOGGLE,
             if running == Some(true) {
-                "Остановить приём"
+                tr("Остановить приём", "Stop reception")
             } else {
-                "Начать приём"
+                tr("Начать приём", "Start reception")
             },
         ),
         (0, ""),
-        (QUIT, "Выход"),
+        (QUIT, tr("Выход", "Exit")),
     ] {
         if id == TOGGLE {
             if running.is_none() {
