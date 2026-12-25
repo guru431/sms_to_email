@@ -1,0 +1,124 @@
+<!-- sms-ui:ui2 -->
+<style id="sms-ui-style">
+    .sms-ui { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: flex-end; margin: 0 0 8px; font-size: 12px; }
+    .sms-ui label { display: flex; flex-direction: column; gap: 2px; color: #555; }
+    .sms-ui label.chk { flex-direction: row; align-items: center; gap: 4px; }
+    .sms-ui input, .sms-ui select { font: inherit; padding: 3px 6px; border: 1px solid #ced4da; border-radius: 4px; background: #fff; box-sizing: border-box; max-width: 100%; }
+    .sms-ui input[type=number] { width: 110px; }
+    .sms-ui input[type=search] { width: 220px; }
+    .sms-ui a { color: #0d6efd; text-decoration: none; }
+    .sms-sum  { margin: 0 0 8px; font-size: 12px; color: #333; }
+    .sms-wrap { overflow: auto; max-height: calc(100vh - 230px); }
+    td.calc   { color: #6c757d; font-style: italic; }
+    @media (max-width: 640px) {
+      body { margin: 10px; }
+      .sms-ui label { width: calc(50% - 6px); }
+      .sms-ui label.chk { width: 100%; }
+      .sms-ui input, .sms-ui select { width: 100%; }
+      .sms-wrap { max-height: 70vh; }
+    }
+</style>
+<script id="sms-ui" data-computed="{{COMPUTED}}">
+(function () {
+  var cfg = document.getElementById('sms-ui');
+  var computed = cfg.getAttribute('data-computed') === '1';
+  if (!document.querySelector('meta[name=viewport]')) {
+    var vp = document.createElement('meta');
+    vp.name = 'viewport';
+    vp.content = 'width=device-width, initial-scale=1';
+    document.head.appendChild(vp);
+  }
+  var table = document.querySelector('table');
+  if (!table || !table.tBodies.length) return;
+  var body = table.tBodies[0];
+  function cents(s) {
+    s = (s || '').replace(/[\s\u2009\u00a0]/g, '');
+    if (!/^-?\d+(\.\d+)?$/.test(s)) return null;
+    return Math.round(parseFloat(s) * 100);
+  }
+  function money(c) {
+    var neg = c < 0;
+    c = Math.abs(c);
+    var whole = Math.floor(c / 100).toString().replace(/\B(?=(\d{3})+(?!\d))/g, '\u2009');
+    return (neg ? '-' : '') + whole + '.' + ('0' + (c % 100)).slice(-2);
+  }
+  var rows = [];
+  for (var i = 0; i < body.rows.length; i++) {
+    var tr = body.rows[i], c = tr.cells;
+    if (c.length < 5) continue;
+    var r = { tr: tr, kind: tr.className, day: c[0].textContent.trim().slice(0, 10).replace(/\./g, '-'),
+              inc: cents(c[1].textContent), exp: cents(c[2].textContent), text: c[4].textContent.toLowerCase() };
+    if (computed && (r.kind === 'credit' || r.kind === 'debit')) {
+      c[3].className += ' calc';
+      c[3].title = 'Расчётный остаток: предыдущий плюс или минус сумма, банк его не сообщал';
+    } else if (r.kind !== 'unknown') {
+      c[3].title = 'Остаток, сообщённый банком';
+    } else {
+      c[3].title = 'Остаток перед следующей операцией по данным банка';
+    }
+    rows.push(r);
+  }
+  var wrap = document.createElement('div');
+  wrap.className = 'sms-wrap';
+  table.parentNode.insertBefore(wrap, table);
+  wrap.appendChild(table);
+  var bar = document.createElement('div');
+  bar.className = 'sms-ui';
+  bar.innerHTML =
+    '<label>С<input type="date" data-f="from"></label>' +
+    '<label>По<input type="date" data-f="to"></label>' +
+    '<label>Строки<select data-f="kind"><option value="">все</option><option value="credit">приход</option>' +
+    '<option value="debit">расход</option><option value="unknown">сверочные разницы</option>' +
+    '<option value="snapshot">сверки остатка</option></select></label>' +
+    '<label>Сумма от<input type="number" min="0" step="0.01" data-f="min"></label>' +
+    '<label>до<input type="number" min="0" step="0.01" data-f="max"></label>' +
+    '<label>Контрагент, комментарий<input type="search" data-f="q"></label>' +
+    '<label class="chk"><input type="checkbox" data-f="sure">без сверочных разниц</label>' +
+    '<a href="status.html">Состояние шлюза</a>';
+  var sum = document.createElement('div');
+  sum.className = 'sms-sum';
+  wrap.parentNode.insertBefore(bar, wrap);
+  wrap.parentNode.insertBefore(sum, wrap);
+  var f = {};
+  var inputs = bar.querySelectorAll('[data-f]');
+  for (var j = 0; j < inputs.length; j++) f[inputs[j].getAttribute('data-f')] = inputs[j];
+  var lastDay = '';
+  for (var d = 0; d < rows.length; d++) if (rows[d].day > lastDay) lastDay = rows[d].day;
+  function kop(v) { var n = Number(v); return v.trim() && isFinite(n) ? Math.round(n * 100) : null; }
+  function apply() {
+    var from = f.from.value, to = f.to.value, kind = f.kind.value, q = f.q.value.trim().toLowerCase();
+    var min = kop(f.min.value), max = kop(f.max.value), sure = f.sure.checked;
+    var shown = 0, inc = 0, exp = 0, gap = 0;
+    for (var k = 0; k < rows.length; k++) {
+      var r = rows[k], amount = r.inc !== null ? r.inc : r.exp;
+      var ok = (!from || r.day >= from) && (!to || r.day <= to) && (!kind || r.kind === kind) &&
+               (!sure || r.kind !== 'unknown') && (!q || r.text.indexOf(q) >= 0) &&
+               (min === null || (amount !== null && amount >= min)) &&
+               (max === null || (amount !== null && amount <= max));
+      r.tr.style.display = ok ? '' : 'none';
+      if (!ok) continue;
+      shown++;
+      if (r.kind === 'credit' && r.inc !== null) inc += r.inc;
+      if (r.kind === 'debit' && r.exp !== null) exp += r.exp;
+      if (r.kind === 'unknown') gap += (r.inc || 0) - (r.exp || 0);
+    }
+    sum.textContent = 'В выборке строк: ';
+    function total(value, suffix) {
+      var b = document.createElement('b');
+      b.textContent = value;
+      sum.appendChild(b);
+      sum.appendChild(document.createTextNode(suffix));
+    }
+    total(shown, ' из ' + rows.length + ' · подтверждённый приход ');
+    total(money(inc), ' · подтверждённый расход ');
+    total(money(exp), ' · сверочные разницы ');
+    total((gap > 0 ? '+' : '') + money(gap),
+      ' · последняя запись ' + (lastDay || '—') + ' · страница обновлена ' + document.lastModified);
+  }
+  var timer = null;
+  bar.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(apply, 150); });
+  bar.addEventListener('change', apply);
+  apply();
+})();
+</script>
+<!-- /sms-ui -->

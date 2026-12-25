@@ -1,0 +1,40 @@
+[package]
+name = "sms-to-email"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "SmsToEmail"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+hex = "0.4"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "native-tls"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = { version = "4", default-features = false }
+sha1 = "0.10"
+ureq = { version = "3", default-features = false, features = ["native-tls", "json"] }
+uuid = { version = "1", features = ["v4"] }
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_Com",
+    "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",
+] }
+winreg = "0.56"
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = "symbols"
+opt-level = "s"
+lto = "thin"

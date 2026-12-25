@@ -16,6 +16,8 @@ config.json
 
 # Project-local test and maintenance scratch files.
 .tmp/
+/target/
+/out/
 
 # Private deployment settings and gateway data.
 site.json

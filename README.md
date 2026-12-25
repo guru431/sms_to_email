@@ -15,11 +15,11 @@
   <a href="#getting-started">Getting started</a> · <a href="#documentation">Documentation</a>
 </p>
 
-[![Alfa-Bank statement with ten transactions and a 450-ruble difference highlighted in yellow](docs/screenshots/statement.png)](docs/screenshots/statement.png)
+[![SMS to Email desktop application before the first modem connection](docs/screenshots/windows.png)](docs/screenshots/windows.png)
 
-*The yellow row marks a 450 ₽ gap between the expected balance and the bank’s figure. A [late SMS](docs/screenshots/reconciled.png) identifies the delivery charge. The [gallery](docs/screenshots/README.md) shows the gateway’s Russian interface with fictional transactions and simulated modem readings.*
+The [native Rust application](src/main.rs) runs in the Windows notification area. Click its icon to see the gateway summary or right-click for quick actions. It saves incoming texts to a local queue **before deleting them from the modem**. If the mail server is down, the gateway can still archive texts and update statements. The CRM reads these files directly.
 
-The gateway runs as a single [PowerShell script](sms.ps1) with a HUAWEI E173 modem. It saves incoming messages to a local queue **before deleting them from the modem**. If the mail server is down, the gateway can still archive texts and update statements. The CRM reads these files directly.
+[Windows guide in Russian](docs/windows.md) · [Delivery settings](docs/screenshots/settings.png) · [Sample bank statement](docs/screenshots/statement.png)
 
 ## Features
 
@@ -37,7 +37,7 @@ The gateway runs as a single [PowerShell script](sms.ps1) with a HUAWEI E173 mod
 
 ### Monitor the gateway
 
-The status page shows the last successful modem poll, memory usage, pending messages, delivery errors and bank counters. Only a complete response to `AT+CMGL` refreshes the heartbeat. A quiet inbox is normal. After repeated failures, the gateway rescans USB devices and can restart the modem or its known hub.
+The status page shows the last successful modem poll, memory usage, pending messages, delivery errors and bank counters. Only a complete response to `AT+CMGL` refreshes the heartbeat. A quiet inbox is normal. Optional USB recovery requires administrator rights and can restart the modem or its known hub, affecting other attached devices.
 
 ## Screenshots
 
@@ -56,38 +56,24 @@ Open any image at full size. The [full gallery](docs/screenshots/README.md) also
 
 ## Getting started
 
-### Try the parser without a modem
+### Install on Windows x64
 
-Run this block from the repository root in Windows PowerShell 5.1. It loads the functions in a temporary scope and parses the late SMS shown above. It skips configuration, modem access and delivery.
+1. Run `SmsToEmail-1.0.0-Setup-x64.exe` for a per-user installation or open the standalone `SmsToEmail.exe`. Install the HUAWEI E173 driver separately.
+2. To migrate, select a private copy of the previous gateway data under **Данные** (Data). Include `config.json`, any `site.json`, `archive`, `check` and `log`. A new installation creates its working files on first use.
+3. In **Настройки** (Settings), choose a port or leave the modem name pattern. Select archive-only mode or configure email, Telegram or both. Save and use the offline check under **Данные**.
+4. Review the recipients and outstanding jobs. Stop the previous gateway during an agreed maintenance window. **Начать приём** starts polling, sends queued notifications and removes saved messages from the modem.
 
-```powershell
-& {
-    . .\sms.ps1
-    $sms = 'Spisano 450.00 schet *0000 v adres Служба доставки «Стриж». Ostatok 52550.00'
-    ConvertFrom-BankSms 'Alfa-Bank' $sms
-}
-```
+Closing the window keeps the application in the tray. Click **Остановить** to stop reception and prevent automatic resumption. Exit from the tray menu.
 
-The result includes `Css = debit`, `Amount = 450` and `Bal = 52550`. You can try other examples from the [bank SMS contract](tests/fixtures/bank-sms-contract.json).
+### Build
 
-### Connect a modem
-
-1. Install the HUAWEI E173 driver and check the COM port name in Windows Device Manager. The driver installer is separate from this repository.
-2. Prepare a private data directory with writable `archive`, `check` and `log` folders. Copy the [archive index](examples/index.html) into `archive`, then copy the [empty statement](examples/statement.html) into the same directory as `alfa_bank_archive.html`, `sberbank_archive.html`, `ip_business_archive.html` and `tbank_archive.html`.
-3. Copy [config.example.json](config.example.json) to `config.json` in the data directory. Match `modemFriendlyName` to the device. Replace the SMTP and Telegram placeholders, clear unused credentials or set `"archive_only": true`. Restrict access to the configuration, archives, queue and logs. They can contain credentials, payment details and login codes.
-4. Check the installation first. Replace the example path below with your data directory.
+Install stable x64 Rust, a linker and Inno Setup 6.7.4+ or 7. Run the following in the repository root.
 
 ```powershell
-powershell -NoProfile -File .\sms.ps1 -Diagnose -DataRoot C:\SMS\data
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
-**Starting the gateway enables real message processing and deletion from modem storage.** Run the following command only when the settings and destination are ready. The loop pauses for 15 seconds between passes.
-
-```powershell
-powershell -NoProfile -File .\sms.ps1 -DataRoot C:\SMS\data
-```
-
-> **Updating an existing installation?** Back up `sms.ps1` and your data directory. Use [local settings](docs/gateway.md#настройки-установки) to preserve custom sender aliases, statement filenames and the From domain before you replace the script.
+The installer and standalone EXE appear under `out\`. The app runs without PowerShell. The [legacy script](sms.ps1) remains available for manual maintenance and rollback.
 
 ## How it works
 
@@ -127,6 +113,15 @@ if ($key) { .\sms.ps1 -Explain $key -DataRoot $data }
 - `-Replay` previews recovery from the journal. Use `-From log` for older modem dumps. `-RebuildHtml` writes previews to `check/rebuild-preview/`. Review the results and stop the gateway for that directory before adding `-Apply` to either command. Only one writer can hold `check/gateway.lock`.
 
 ### Tests
+
+```powershell
+& .\scripts\test-rust.ps1
+& .\scripts\test-rust.ps1 -Full
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+The full Rust suite includes a round trip through Windows PowerShell 5.1. Both modes use synthetic messages and simulated delivery.
 
 The [gateway tests](tests/sms.Tests.ps1) use a simulated serial port. The [statement tests](tests/ledger.Tests.ps1) work on temporary files.
 
