@@ -8,6 +8,7 @@ use crate::{
     modem, storage,
 };
 use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Utc};
 use draw::{AMBER, Fonts, GREEN, IDLE, RED};
 use serde_json::{Value, json};
 use std::{
@@ -119,6 +120,31 @@ fn set_autorun(enabled: bool) -> Result<()> {
     Ok(())
 }
 
+fn server_status_is_fresh(status: &Value, now: DateTime<Utc>) -> bool {
+    status["UpdatedUtc"]
+        .as_str()
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .is_some_and(|updated| (-120..=120).contains(&(now - updated.to_utc()).num_seconds()))
+}
+
+#[test]
+fn tray_rejects_stale_or_future_server_status() {
+    let now = DateTime::parse_from_rfc3339("2026-10-05T10:00:00Z")
+        .unwrap()
+        .to_utc();
+    for (timestamp, accepted) in [
+        ("2026-10-05T09:59:45Z", true),
+        ("2026-10-05T09:57:59Z", false),
+        ("2026-10-05T10:02:01Z", false),
+        ("", false),
+    ] {
+        assert_eq!(
+            server_status_is_fresh(&json!({"UpdatedUtc": timestamp}), now),
+            accepted
+        );
+    }
+}
+
 struct App {
     hwnd: HWND,
     scale: Scale,
@@ -126,6 +152,7 @@ struct App {
     tray: tray::Tray,
     root: PathBuf,
     profile: Option<PathBuf>,
+    monitor: bool,
     cfg: Value,
     saved: bool,
     remember_start: bool,
@@ -144,8 +171,8 @@ struct App {
 
 impl App {
     unsafe fn create(hwnd: HWND, scale: Scale, dir: Option<PathBuf>) -> Result<(Self, bool)> {
-        let (root, profile, resume) = if let Some(dir) = dir {
-            (dir, None, false)
+        let (root, profile, resume, monitor) = if let Some(dir) = dir {
+            (dir, None, false, false)
         } else {
             let base = PathBuf::from(env::var_os("LOCALAPPDATA").context("Нет LOCALAPPDATA")?)
                 .join("SmsToEmail");
@@ -160,7 +187,13 @@ impl App {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| base.join("data"));
             ensure!(root.is_absolute(), "Проверьте папку в profile.json");
-            (root, Some(path), profile["enabled"] == true)
+            let monitor = profile["monitor"] == true;
+            (
+                root,
+                Some(path),
+                profile["enabled"] == true && !monitor,
+                monitor,
+            )
         };
         let mut app = Self {
             hwnd,
@@ -169,6 +202,7 @@ impl App {
             tray: tray::Tray::new(hwnd),
             root,
             profile,
+            monitor,
             cfg: Value::Null,
             saved: false,
             remember_start: false,
@@ -316,7 +350,14 @@ impl App {
         if !self.problem.is_empty() {
             return first("Требуется внимание", &self.problem, RED);
         }
-        if self.worker.is_none() {
+        if self.monitor && self.status.is_null() {
+            return first(
+                "Нет свежего статуса шлюза",
+                "Проверьте фоновый запуск в планировщике Windows.",
+                AMBER,
+            );
+        }
+        if self.worker.is_none() && !self.monitor {
             if !self.configured() {
                 return first(
                     "Настройте приём SMS",
@@ -374,10 +415,18 @@ impl App {
     unsafe fn set(&self, id: u32, text: &str) {
         SetWindowTextW(GetDlgItem(self.hwnd, id as i32), wide(text).as_ptr());
     }
+    fn read_status(&self) -> Value {
+        let status = storage::json_file(&self.root.join("check/status.json")).unwrap_or_default();
+        if self.monitor && !server_status_is_fresh(&status, Utc::now()) {
+            Value::Null
+        } else {
+            status
+        }
+    }
     unsafe fn reload(&mut self) {
         self.saved = self.root.join("config.json").is_file();
         self.problem.clear();
-        self.status = storage::json_file(&self.root.join("check/status.json")).unwrap_or_default();
+        self.status = self.read_status();
         self.cfg = match config::load(&self.root) {
             Ok(v) => v,
             Err(e) => {
@@ -394,6 +443,7 @@ impl App {
     }
     unsafe fn layout(&self) {
         let idle = self.worker.is_none();
+        let editable = idle && !self.monitor;
         self.set(
             TOGGLE,
             if self.stopping {
@@ -408,17 +458,17 @@ impl App {
         );
         for &(child, id, page) in &self.children {
             let enabled = match id {
-                DIRECTORY | PICK_DIR | APPLY_DIR => idle && self.profile.is_some(),
+                DIRECTORY | PICK_DIR | APPLY_DIR => editable && self.profile.is_some(),
                 AUTORUN => self.profile.is_some(),
-                TOGGLE => !self.stopping,
-                MODEM | PORTS | ARCHIVE_ONLY | SAVE | USB => idle && self.cfg.is_object(),
-                n if n > MODEM => idle && self.cfg.is_object() && !self.only,
+                TOGGLE => !self.monitor && !self.stopping,
+                MODEM | PORTS | ARCHIVE_ONLY | SAVE | USB => editable && self.cfg.is_object(),
+                n if n > MODEM => editable && self.cfg.is_object() && !self.only,
                 _ => true,
             };
             EnableWindow(child, enabled.into());
             ShowWindow(
                 child,
-                if page == 0 || page == self.page {
+                if (page == 0 || page == self.page) && !(self.monitor && id == TOGGLE) {
                     SW_SHOWNA
                 } else {
                     SW_HIDE
@@ -516,6 +566,18 @@ impl App {
     }
     unsafe fn tick(&mut self) {
         let mut changed = false;
+        if self.monitor {
+            let status = self.read_status();
+            if status != self.status {
+                let before = self.health();
+                self.status = status;
+                let (title, details, _) = self.health();
+                if before.0 != title || before.1 != details {
+                    self.event(&title);
+                }
+                changed = true;
+            }
+        }
         if let Some(worker) = &self.worker {
             let finished = worker.finished();
             let reports: Vec<_> = worker.reports.try_iter().collect();
@@ -581,6 +643,14 @@ impl App {
         Ok(())
     }
     unsafe fn command(&mut self, id: u32) -> Result<()> {
+        if self.monitor
+            && matches!(
+                id,
+                TOGGLE | PORTS | ARCHIVE_ONLY | USB | SAVE | PICK_DIR | APPLY_DIR
+            )
+        {
+            return Ok(());
+        }
         match id {
             HOME | SETTINGS | EVENTS | DATA => {
                 self.page = id;
@@ -769,7 +839,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                         WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                             PostMessageW(hwnd, ACTION, HOME as usize, 0);
                         }
-                        WM_RBUTTONUP | WM_CONTEXTMENU => tray::popup(hwnd, app.worker.is_some()),
+                        WM_RBUTTONUP | WM_CONTEXTMENU => {
+                            tray::popup(hwnd, (!app.monitor).then_some(app.worker.is_some()))
+                        }
                         _ => (),
                     }
                     return 0;

@@ -121,7 +121,7 @@ unsafe fn status_icon(colour: u32) -> HICON {
     icon
 }
 
-pub unsafe fn popup(hwnd: HWND, running: bool) {
+pub unsafe fn popup(hwnd: HWND, running: Option<bool>) {
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return;
@@ -130,10 +130,9 @@ pub unsafe fn popup(hwnd: HWND, running: bool) {
         (HOME, "Открыть сводку"),
         (SETTINGS, "Настройки"),
         (OPEN_ARCHIVE, "Архив SMS"),
-        (0, ""),
         (
             TOGGLE,
-            if running {
+            if running == Some(true) {
                 "Остановить приём"
             } else {
                 "Начать приём"
@@ -142,6 +141,12 @@ pub unsafe fn popup(hwnd: HWND, running: bool) {
         (0, ""),
         (QUIT, "Выход"),
     ] {
+        if id == TOGGLE {
+            if running.is_none() {
+                continue;
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        }
         AppendMenuW(
             menu,
             if id == 0 { MF_SEPARATOR } else { MF_STRING },

@@ -37,6 +37,7 @@ Name: "autostart"; Description: "Запускать в трее при вход�
 
 [Files]
 Source: "{#Binary}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\scripts\register-server-startup.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\SMS to Email"; Filename: "{app}\SmsToEmail.exe"
