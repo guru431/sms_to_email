@@ -2532,7 +2532,10 @@ Describe 'Ручной повтор и диагностика' {
         $site = Join-Path $Root 'site.json'
         [IO.File]::WriteAllText($configPath, ($config | ConvertTo-Json))
     }
-    AfterEach { Remove-Item -LiteralPath $configPath,$site -Force -ErrorAction SilentlyContinue }
+    AfterEach {
+        [IO.File]::Delete($configPath)
+        [IO.File]::Delete($site)
+    }
 
     It 'разрешает только выбранные недоставки и не перезаписывает существующий запрос' {
         $job = New-NotificationJob 'example' @((New-Sms 'example' 'test'))

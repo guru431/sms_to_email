@@ -13,17 +13,23 @@
 }
 
 Describe 'Командная строка Windows PowerShell' {
+    It 'запускает диагностику в отдельном процессе Windows PowerShell' {
+        $output = & "$PSHOME\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $gateway -DataRoot $root -Diagnose
+        $LASTEXITCODE | Should -Be 0
+        ($output -join "`n") | Should -Match 'version [A-F0-9]{12}'
+        Test-Path -LiteralPath $retryFlagPath | Should -BeFalse
+        Test-Path -LiteralPath $checkPath | Should -BeFalse
+    }
+
     It 'возвращает код <expected> для <mode>' -ForEach @(
-        @{ mode='-Diagnose'; expected=0; pattern='version [A-F0-9]{12}' }
-        @{ mode='-Audit'; expected=0; pattern='"Coverage"' }
-        @{ mode='-Explain archive:1'; expected=0; pattern='"Alias":\s*"Demo"' }
-        @{ mode='-PreviewRetry'; expected=0; pattern='"TelegramChunks"' }
-        @{ mode='-QueueRetry -Apply'; expected=1; pattern='no eligible deliveries' }
-        @{ mode='-Audit -Diagnose'; expected=2; pattern='Choose one' }
-        @{ mode='-Audit -Apply'; expected=2; pattern='not supported' }
+        @{ mode='-Audit'; argv=@{Audit=$true}; expected=0; pattern='"Coverage"' }
+        @{ mode='-Explain archive:1'; argv=@{Explain='archive:1'}; expected=0; pattern='"Alias":\s*"Demo"' }
+        @{ mode='-PreviewRetry'; argv=@{PreviewRetry=$true}; expected=0; pattern='"TelegramChunks"' }
+        @{ mode='-QueueRetry -Apply'; argv=@{QueueRetry=$true; Apply=$true}; expected=1; pattern='no eligible deliveries' }
+        @{ mode='-Audit -Diagnose'; argv=@{Audit=$true; Diagnose=$true}; expected=2; pattern='Choose one' }
+        @{ mode='-Audit -Apply'; argv=@{Audit=$true; Apply=$true}; expected=2; pattern='not supported' }
     ) {
-        $argv = $mode.Split(' ')
-        $output = & "$PSHOME\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $gateway -DataRoot $root @argv
+        $output = & $gateway -DataRoot $root @argv 6>&1
         $LASTEXITCODE | Should -Be $expected
         ($output -join "`n") | Should -Match $pattern
         Test-Path -LiteralPath $retryFlagPath | Should -BeFalse
